@@ -1,8 +1,11 @@
 package regs_savestates;
 
-	parameter [9:0] SSREG_INDEX_CPU_1    = 10'd0;   parameter [63:0] SSREG_DEFAULT_CPU_1    = 64'hE064000000000000; // warning: defined new with same values in T65.vhd, as file is VHDL
-	parameter [9:0] SSREG_INDEX_CPU_2    = 10'd1;   parameter [63:0] SSREG_DEFAULT_CPU_2    = 64'h0000012000000001; // warning: defined new with same values in T65.vhd, as file is VHDL
-	parameter [9:0] SSREG_INDEX_CPU_3    = 10'd2;   parameter [63:0] SSREG_DEFAULT_CPU_3    = 64'h0000000000000000; // warning: defined new with same values in T65.vhd, as file is VHDL
+	parameter [9:0] SSREG_INDEX_CPU_1    = 10'd0;   parameter [63:0] SSREG_DEFAULT_CPU_1    = 64'h0000001700000000;
+	parameter [9:0] SSREG_INDEX_CPU_2    = 10'd1;   parameter [63:0] SSREG_DEFAULT_CPU_2    = 64'h0010F00390100028;
+	parameter [9:0] SSREG_INDEX_CPU_3    = 10'd2;   parameter [63:0] SSREG_DEFAULT_CPU_3    = 64'h0000000000000000;
+	parameter [9:0] SSREG_INDEX_CPU_4    = 10'd3;   parameter [63:0] SSREG_DEFAULT_CPU_4    = 64'h00000000000000FF;
+	parameter [9:0] SSREG_INDEX_CPU_5    = 10'd13;  parameter [63:0] SSREG_DEFAULT_CPU_5    = 64'h0000000000000800;
+	parameter [9:0] SSREG_INDEX_CPU_IO   = 10'd14;  parameter [63:0] SSREG_DEFAULT_CPU_IO   = 64'h0000000000000000;
 
 	parameter [9:0] SSREG_INDEX_PPU_1    = 10'd4;   parameter [63:0] SSREG_DEFAULT_PPU_1    = 64'h0000000000000000;
 	parameter [9:0] SSREG_INDEX_PPU_2    = 10'd5;   parameter [63:0] SSREG_DEFAULT_PPU_2    = 64'h0000000000000000;
@@ -18,6 +21,11 @@ package regs_savestates;
 	parameter [9:0] SSREG_INDEX_APU_DMC1 = 10'd17;  parameter [63:0] SSREG_DEFAULT_APU_DMC1 = 64'h0000000000000000;
 	parameter [9:0] SSREG_INDEX_APU_DMC2 = 10'd18;  parameter [63:0] SSREG_DEFAULT_APU_DMC2 = 64'h0000000000000000;
 	parameter [9:0] SSREG_INDEX_APU_FCT  = 10'd19;  parameter [63:0] SSREG_DEFAULT_APU_FCT  = 64'h0000000000007FFF;
+	parameter [9:0] SSREG_INDEX_APU_CH1  = 10'd20;  parameter [63:0] SSREG_DEFAULT_APU_CH1  = 64'h0000000000000000;
+	parameter [9:0] SSREG_INDEX_APU_CH2  = 10'd21;  parameter [63:0] SSREG_DEFAULT_APU_CH2  = 64'h0000000000000000;
+	parameter [9:0] SSREG_INDEX_APU_CH3  = 10'd22;  parameter [63:0] SSREG_DEFAULT_APU_CH3  = 64'h0000000000000000;
+	parameter [9:0] SSREG_INDEX_APU_CH4  = 10'd23;  parameter [63:0] SSREG_DEFAULT_APU_CH4  = 64'h0000000000000000;
+	parameter [9:0] SSREG_INDEX_APU_CH5  = 10'd15;  parameter [63:0] SSREG_DEFAULT_APU_CH5  = 64'h0000000000000000;
 
 	parameter [9:0] SSREG_INDEX_TOP      = 10'd24;  parameter [63:0] SSREG_DEFAULT_TOP      = 64'h0000000000000000;
 
@@ -40,5 +48,10 @@ package regs_savestates;
 	parameter [9:0] SSREG_INDEX_SNDMAP3  = 10'd50;
 	parameter [9:0] SSREG_INDEX_SNDMAP4  = 10'd51;
 	parameter [9:0] SSREG_INDEX_SNDMAP5  = 10'd52;
+	parameter [9:0] SSREG_INDEX_SNDMAP6  = 10'd53;
+	parameter [9:0] SSREG_INDEX_SNDMAP7  = 10'd54;
+	parameter [9:0] SSREG_INDEX_SNDMAP8  = 10'd55;
+	parameter [9:0] SSREG_INDEX_SNDMAP9  = 10'd56;
+	parameter [9:0] SSREG_INDEX_SNDMAP10 = 10'd57;
 
 endpackage

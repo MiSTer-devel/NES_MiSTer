@@ -27,6 +27,7 @@
 
 module miraclepiano (
   input  wire           clk,     //(Use 21.477 MHz clk for most things)
+  input  wire           pal_master, // clk is the 26.6 MHz PAL/Dendy master
   input  wire           reset,
   input  wire           strobe,
   input  wire           joypad_clock,
@@ -179,6 +180,7 @@ dpram #(" ", 9) outbuffer
 
 midi_uart miracle(
 	.clk(clk),
+	.pal_master(pal_master),
 	.reset(reset),
 	.tdata_i(tdata_i),
 	.data_i(tdata_m),
@@ -198,6 +200,7 @@ endmodule
 
 module midi_uart (
   input  wire           clk,
+  input  wire           pal_master, // clk is the 26.6 MHz PAL/Dendy master
 //  input  wire           clk179_en,  //Use 21.477 MHz clk
   input  wire           reset,
   input  wire           tdata_i,
@@ -237,8 +240,9 @@ assign rxds = rxd_sync[1];
 //// write registers ////
 
 localparam [16-1:0] HALF_PERIOD=16'd343; // 21.477MHz/31250Hz = 687.27
+localparam [16-1:0] HALF_PERIOD_PAL=16'd425; // 26.602MHz/31250Hz = 851.25
 // SERPER
-reg  [ 16-1:0] serper = HALF_PERIOD;
+wire [ 16-1:0] serper = pal_master ? HALF_PERIOD_PAL : HALF_PERIOD;
 
 // SERDAT
 reg  [ 16-1:0] serdat = 16'h0000;

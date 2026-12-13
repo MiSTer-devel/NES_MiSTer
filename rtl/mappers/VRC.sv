@@ -1018,6 +1018,8 @@ endmodule
 
 module vrc7_mixed (
 	input         clk,
+	input         pal_master,  // clk is the 26.6 MHz PAL/Dendy master
+	input         paused,      // master clock stopped
 	input         ce,    // Negedge M2 (aka CPU ce)
 	input         enable,
 	input         wren,
@@ -1044,28 +1046,21 @@ always@(posedge clk) begin
 		ce_count <= 0;
 	else if (ce)
 		ce_count <= 0;
-	else
+	else if (~paused)
 		ce_count <= ce_count + 4'd1;
 end
 
 wire ack;
-wire ce_ym2143 = ce | (ce_count==4'd5);
+wire ce_ym2143 = ce | (~paused && ce_count==4'd5);
 wire signed [13:0] ym2143audio;
 wire wr_audio = wren && (addr_in[15:6]==10'b1001_0000_00) && (addr_in[4:0]==5'b1_0000); //0x9010 or 0x9030
-eseopll ym2143vrc7 (clk,~enable, ce_ym2143,wr_audio,ce_ym2143,ack,wr_audio,{15'b0,addr_in[5]},data_in,ym2143audio);
+eseopll ym2143vrc7 (clk,~enable, ce_ym2143,wr_audio,ce_ym2143,ack,wr_audio,{15'b0,addr_in[5]},data_in,ym2143audio,pal_master);
 
-// The strategy here:
-// VRC7 sound is very low, and the top bit is seldom (if ever) used. It's output as signed with
-// an actual used range of 6 * +/-512 = +/-3072.  What we do is convert to unsigned (+2048),
-// then clip to 4095. This clips the top 50% of the values, which are unlikely to be needed. This volume
-// is low compared to NES audio, so we mix accordingly, again clipping if needed. The result
-// is audio mixed more or less correctly and at a similar level to the audio from regular games.
-
-wire [13:0] audio_exp = ym2143audio + 14'h800;
-wire [13:0] audio_clip = audio_exp > 14'hFFF ? 14'hFFF : audio_exp;
-wire [15:0] audio_boost = {audio_clip[11:0], 4'b0000};
-wire [16:0] audio_mixed = audio_in[15:1] + audio_boost[15:1] + audio_boost[15:2] + audio_boost[15:4];
-assign audio_out = soff ? audio_in[15:1] : (audio_mixed[16] ? 16'hFFFF : audio_mixed[15:0]);
+// VRC7 output is signed, with a used range of about 6 * +/-512. It is low compared to NES
+// audio, so it is boosted 13x, added around the APU's silence point and clamped at the ends.
+wire signed [18:0] ym_wide = ym2143audio;
+wire signed [18:0] audio_mixed = $signed({4'b0000, audio_in[15:1]}) + (ym_wide <<< 3) + (ym_wide <<< 2) + ym_wide;
+assign audio_out = soff ? audio_in[15:1] : audio_mixed[18] ? 16'h0000 : |audio_mixed[17:16] ? 16'hFFFF : audio_mixed[15:0];
 
 endmodule
 

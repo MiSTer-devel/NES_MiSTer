@@ -237,10 +237,11 @@ SS5b_audio snd_5b (
 // mixing.
 
 wire [15:0] exp_out;
-wire [15:0] exp_adj = (|exp_out[15:14] ? 16'hFFFF : {exp_out[13:0], exp_out[1:0]});
-wire [16:0] audio_mix = audio_in + (exp_adj + exp_adj[15:1]);
+wire [17:0] exp_adj = {exp_out, exp_out[1:0]};
+wire [18:0] audio_mix = {3'b000, audio_in} + {1'b0, exp_adj} + {2'b00, exp_adj[17:1]};
 
-assign audio_out = 16'hFFFF - audio_mix[16:1];
+// The sum is wide enough not to wrap; past the end of the range it clamps.
+assign audio_out = |audio_mix[18:17] ? 16'h0000 : 16'hFFFF - audio_mix[16:1];
 
 endmodule
 

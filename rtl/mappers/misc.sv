@@ -2588,6 +2588,8 @@ endmodule
 // #31 -  NSF Player
 module NSF(
 	input        clk,         // System clock
+	input        pal_master,  // clk is the 26.6 MHz PAL/Dendy master
+	input        paused,      // master clock stopped
 	input        ce,          // M2 ~cpu_clk
 	input        enable,      // Mapper enabled
 	input [31:0] flags,       // Cart flags
@@ -2643,7 +2645,7 @@ wire [3:0] submapper = flags[24:21];
 wire IsNSF = submapper == 4'hF;
 reg [7:0] nsf_reg [15:0];
 reg [15:0] counter;
-reg [5:0] clk1MHz;
+reg [7:0] clk1MHz;
 
 // Resuse MMC5 multiplier instead?
 reg [7:0] multiplier_1;
@@ -2688,12 +2690,14 @@ reg [4:0] vrc7_add;
 */
 integer i;
 always @(posedge clk) begin
-	// 21.477272MHz/1MHz
-	// Using 21.5; Replace with actual pll?
+	// 1 MHz: 2 ticks per 43 clocks at 21.477 MHz, 5 per 133 at 26.602 MHz.
 	clk1MHz <= clk1MHz + 1'b1;
-	if (clk1MHz == 6'd42)
-		clk1MHz <= 6'd0;
-	if (clk1MHz == 6'd21 || clk1MHz == 6'd42) begin
+	if (clk1MHz >= (pal_master ? 8'd132 : 8'd42))
+		clk1MHz <= 8'd0;
+	if (paused)
+		clk1MHz <= clk1MHz;
+	else if (pal_master ? (clk1MHz == 8'd26 || clk1MHz == 8'd53 || clk1MHz == 8'd79 || clk1MHz == 8'd106 || clk1MHz == 8'd132)
+	               : (clk1MHz == 8'd21 || clk1MHz == 8'd42)) begin
 		counter <= counter - 1'b1;
 		if (counter == 16'h0000)
 		begin

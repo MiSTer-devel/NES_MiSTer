@@ -45,7 +45,8 @@ entity eseopll is
     wrt     : in std_logic;
     adr     : in std_logic_vector(15 downto 0);
     dbo     : in std_logic_vector(7 downto 0);
-    wav     : out std_logic_vector(13 downto 0)
+    wav     : out std_logic_vector(13 downto 0);
+    pal_master : in std_logic   -- clk21m is the 26.6 MHz PAL/Dendy master (8 clocks per OPLL cycle)
  );
 end eseopll;
 
@@ -60,7 +61,7 @@ architecture RTL of eseopll is
   signal MO   : std_logic_vector(9 downto 0);
   signal RO   : std_logic_vector(9 downto 0);
 
-  signal counter : integer range 0 to 72*6;
+  signal counter : integer range 0 to 72*8;
 
   signal A_buf    : std_logic;
   signal dbo_buf  : std_logic_vector(7 downto 0);
@@ -88,9 +89,9 @@ begin
         if req = '1' then
           if enawait = '1' then
             if adr(0) = '0' then
-              counter <= 4*6;
+              if pal_master = '1' then counter <= 4*8; else counter <= 4*6; end if;
             else
-              counter <= 72*6;
+              if pal_master = '1' then counter <= 72*8; else counter <= 72*6; end if;
             end if;
           end if;
           A_buf <= adr(0);

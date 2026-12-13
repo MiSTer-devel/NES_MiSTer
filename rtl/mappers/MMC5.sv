@@ -744,13 +744,16 @@ APU mmc5apu(
 	.MMC5           (1),
 	.clk            (clk),
 	.ce             (ce),
+	.cpu_phi1       (1'b0),
 	.PHI2           (phi2),
 	.CS             (apu_cs),
 	.reset          (~enable | SaveStateBus_load),
+	.aclk_overlap   (1'b0),
 	.ADDR           (addr_in[4:0]),
 	.DIN            (data_in),
 	.DOUT           (data_out),
 	.RW             (~wren),
+	.DBG            (1'b0),
 	.audio_channels (5'b10011),
 	.Sample         (audio),
 	.DmaReq         (DmaReq),
@@ -771,6 +774,11 @@ defparam mmc5apu.SSREG_INDEX_TOP  = SSREG_INDEX_SNDMAP1;
 defparam mmc5apu.SSREG_INDEX_DMC1 = SSREG_INDEX_SNDMAP2;
 defparam mmc5apu.SSREG_INDEX_DMC2 = SSREG_INDEX_SNDMAP3;
 defparam mmc5apu.SSREG_INDEX_FCT  = SSREG_INDEX_SNDMAP4;
+defparam mmc5apu.SSREG_INDEX_CH1  = SSREG_INDEX_SNDMAP6;
+defparam mmc5apu.SSREG_INDEX_CH2  = SSREG_INDEX_SNDMAP7;
+defparam mmc5apu.SSREG_INDEX_CH3  = SSREG_INDEX_SNDMAP8;
+defparam mmc5apu.SSREG_INDEX_CH4  = SSREG_INDEX_SNDMAP9;
+defparam mmc5apu.SSREG_INDEX_CH5  = SSREG_INDEX_SNDMAP10;
 
 // savestates
 localparam SAVESTATE_MODULES    = 2;

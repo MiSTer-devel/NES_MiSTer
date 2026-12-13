@@ -5,7 +5,7 @@ module video
 (
 	input        clk,
 	input        reset,
-	input  [1:0] cnt,
+	input  [2:0] cnt,
 	input  [5:0] color,
 	input  [8:0] count_h,
 	input  [8:0] count_v,
@@ -37,13 +37,16 @@ module video
 	output [7:0] B
 );
 
+// The PPU hands over each pixel as it enters its DAC, three dots after the dot counters pass
+// it, so sync, blank and the reticle wait three dots more.
 reg vsync_reg, hsync_reg, hblank_reg, vblank_reg;
-reg [1:0] hsync_shift, vsync_shift, hblank_shift, vblank_shift;
+reg [4:0] hsync_shift, vsync_shift, hblank_shift, vblank_shift;
+reg [1:0] reticle_d[3];
 
-assign HSync = hsync_shift[1];
-assign VSync = vsync_shift[1];
-assign HBlank = hblank_shift[1];
-assign VBlank = vblank_shift[1];
+assign HSync = hsync_shift[4];
+assign VSync = vsync_shift[4];
+assign HBlank = hblank_shift[4];
+assign VBlank = vblank_shift[4];
 
 wire hsync_out = hsync_reg | nes_hsync;
 wire vsync_out = vsync_reg | nes_vsync;
@@ -52,7 +55,7 @@ wire vblank_out = vblank_reg | nes_vblank;
 
 reg pix_ce;
 wire       vs_mode = (sys_type == 2'b11);
-wire [5:0] color_source = reticle[0] ? (reticle[1] ? 6'h21 : 6'h15) : color;
+wire [5:0] color_source = reticle_d[2][0] ? (reticle_d[2][1] ? 6'h21 : 6'h15) : color;
 wire [5:0] color_ef;
 wire [3:0] vs_color_math;
 
@@ -66,7 +69,7 @@ vs_palette_lut vs_palette_lut
 );
 
 always @(posedge clk) begin
-	pix_ce   <= ~cnt[1] & ~cnt[0];
+	pix_ce   <= (cnt == 3'd0);
 end
 
 assign ce_pix = pix_ce;
@@ -238,10 +241,11 @@ always @(posedge clk) begin
 	reg [2:0] emph;
 
 	if (pix_ce) begin
-		hsync_shift <= {hsync_shift[0], hsync_out};
-		vsync_shift <= {vsync_shift[0], vsync_out};
-		hblank_shift <= {hblank_shift[0], hblank_out};
-		vblank_shift <= {vblank_shift[0], vblank_out};
+		hsync_shift <= {hsync_shift[3:0], hsync_out};
+		vsync_shift <= {vsync_shift[3:0], vsync_out};
+		hblank_shift <= {hblank_shift[3:0], hblank_out};
+		vblank_shift <= {vblank_shift[3:0], vblank_out};
+		reticle_d <= '{reticle, reticle_d[0], reticle_d[1]};
 
 		if (h == 0 && v == 0)
 			hold_reset <= 1'b0;
