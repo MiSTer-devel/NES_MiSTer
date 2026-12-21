@@ -57,6 +57,8 @@ wire copy_due = copy_pend | (copy_w & copy_second);
 // the stale byte only at leads 2 and 3.
 reg       nt_load = 0;
 reg [1:0] nt_d = 0;
+// The dot-257 copy follows the dot-255 rendering decision of the vertical increment.
+reg copy_h_ok;
 
 assign SS_vram_BACK[    0] = ppu_incr;
 assign SS_vram_BACK[15: 1] = vram_v;
@@ -64,13 +66,14 @@ assign SS_vram_BACK[30:16] = vram_t;
 assign SS_vram_BACK[33:31] = vram_x;
 assign SS_vram_BACK[   34] = ppu_address_latch;
 assign SS_vram_BACK[52:51] = {copy_second, copy_pend};
-assign SS_vram_BACK[63:55] = 9'b0; // free to be used
+assign SS_vram_BACK[   55] = copy_h_ok;
+assign SS_vram_BACK[63:56] = 8'b0; // free to be used
 
 wire write_2006b = copy_due;
 
 wire inc_horizontal = (cycle[2:0] == 7 && ((cycle <= 255) || (cycle >= 320 && cycle <= 335)) && is_rendering);
 wire inc_vertical = (cycle == 255) && is_rendering;
-wire copy_hscroll = ((cycle == 257) && is_rendering) || write_2006b;
+wire copy_hscroll = ((cycle == 257) && copy_h_ok) || write_2006b;
 wire copy_vscroll = ((cycle >= 279 && cycle <= 303) && is_pre_render && is_rendering) || write_2006b;
 
 wire  [14:0] vram_t_mask;
@@ -86,7 +89,10 @@ always @(posedge clk) begin
 		vram_x           <= SS_vram[33:31]; //0;
 		ppu_address_latch <= SS_vram[   34]; //0;
 		{copy_second, copy_pend} <= SS_vram[52:51];
+		copy_h_ok        <= SS_vram[   55];
 	end else if (ce) begin
+		if (cycle == 255)
+			copy_h_ok <= is_rendering;
 
 		// Horizontal copy at cycle 256 and rendering OR if delayed 2006 write
 		if (copy_hscroll)
@@ -517,6 +523,7 @@ module OAMEval(
 	input oam_addr_write,      // Load oam with specified value, when writing to NES $2003.
 	input oam_data_write,      // Load oam_ptr with specified value, when writing to NES $2004.
 	input [7:0] oam_din,       // New value for oam or oam_ptr
+	input [7:0] oam_din_next,  // oam_din as it will be next clock
 	input oam_refill,          // The last $2004 write's dot ends with a new write's byte on D
 	input [7:0] refill_din,
 	output reg overflow,   // Set to true if we had more than 8 objects on a scan line. Reset when exiting vblank.
@@ -568,7 +575,6 @@ enum {
 } oam_state = STATE_IDLE;
 
 reg [7:0] oam_temp[64];    // OAM Temporary buffer, normally 32 bytes, 64 for extra sprites
-reg [7:0] oam[256];        // OAM RAM, 256 bytes
 reg [7:0] oam_addr;        // OAM Address Register 2003
 reg [2:0] oam_secondary_row;   // Pointer to oam_temp;
 reg [7:0] oam_data;        // OAM Data Register 2004
@@ -631,12 +637,6 @@ wire [4:0] copy_src    = row_moved ? row_open : auto_start ? oamaddr_row : oam_s
 reg  [2:0] col_open;
 reg        sel_open;
 wire       col_moved   = row_moved && addr_sel && sel_open && oamaddr_col != col_open;
-wire [63:0] copy_row   = {oam[{copy_src, 3'd7}], oam[{copy_src, 3'd6}], oam[{copy_src, 3'd5}], oam[{copy_src, 3'd4}],
-                          oam[{copy_src, 3'd3}], oam[{copy_src, 3'd2}], oam[{copy_src, 3'd1}], oam[{copy_src, 3'd0}]};
-wire       attr_open   = col_open[1:0] == 2'b10;
-wire [7:0] agree       = ~(copy_row[{oamaddr_col, 3'd0} +: 8] ^ copy_row[{col_open, 3'd0} +: 8])
-                         | {3'b000, {3{attr_open}}, 2'b00};
-integer    c, b;
 
 always @(posedge clk) if (mclk_ce) begin
 	was_open <= oam_open;
@@ -646,6 +646,110 @@ always @(posedge clk) if (mclk_ce) begin
 	if (~oam_open)
 		parity_on <= rendering_row && visible && cycle < 9'd256;
 end
+
+// OAM: 32 rows of 8 bytes in three copies of one block RAM, one per pair of read ports. Each port
+// reads every clock, so a dot's reads are taken the clock before its strobe and a row copy's source
+// and target the clock the copy happens. The copy is written a clock later and forwarded meanwhile;
+// a byte write waits for the first clock after its strobe that no copy uses.
+wire [4:0] rd1_row = oam_addr[7:3];
+wire [4:0] rd2_row = refresh_step ? refresh_addr[7:3] : oam_din_next[7:3];
+wire [4:0] rd3_row = Savestate_OAMRdEn ? Savestate_OAMAddr[7:3] : oam_addr_ex[5:1];
+wire [63:0] q1a, q1b, q2a, q2b, q3b;
+
+reg        cp_wr = 0;
+reg  [4:0] cp_row, src_rd, tgt_rd;
+reg  [2:0] cp_col, cp_col_open;
+reg        cp_masked;
+reg        pw_cp = 0;
+reg  [4:0] pw_row;
+reg [63:0] pw_data;
+wire [63:0] src_row = (pw_cp && pw_row == src_rd) ? pw_data : q1b;
+wire [63:0] tgt_row = (pw_cp && pw_row == tgt_rd) ? pw_data : q2b;
+wire  [7:0] agree   = ~(src_row[{cp_col, 3'd0} +: 8] ^ src_row[{cp_col_open, 3'd0} +: 8])
+                      | {3'b000, {3{cp_col_open[1:0] == 2'b10}}, 2'b00};
+reg  [63:0] cp_data;
+always @* begin
+	cp_data = src_row;
+	if (cp_masked)
+		cp_data[{cp_col, 3'd0} +: 8] = (src_row[{cp_col, 3'd0} +: 8] & agree) | (tgt_row[{cp_col, 3'd0} +: 8] & ~agree);
+end
+
+wire       ref_set = ~reset && ce && oam_refill && ~rendering;
+wire       cpu_set = ~reset && ce && oam_data_write && ~rendering;
+reg        ref_pend = 0, cpu_pend = 0;
+reg  [7:0] ref_addr, ref_byte, cpu_addr, cpu_byte;
+wire       wr_ss   = Savestate_OAMWrEn;
+wire       wr_cp   = cp_wr && ~wr_ss;
+wire       wr_ref  = ref_pend && ~wr_ss && ~cp_wr;
+wire       wr_any  = wr_ss || cp_wr || ref_pend || cpu_pend;
+wire [7:0] wr_addr = wr_ss ? Savestate_OAMAddr : wr_ref ? ref_addr : cpu_addr;
+wire [7:0] wr_byte = wr_ss ? Savestate_OAMWriteData : wr_ref ? ref_byte : cpu_byte;
+wire [4:0] wr_row  = wr_cp ? cp_row : wr_addr[7:3];
+wire [63:0] wr_data = wr_cp ? cp_data : {8{wr_byte}};
+wire [7:0] wr_be   = wr_cp ? 8'hFF : 8'd1 << wr_addr[2:0];
+wire [4:0] a1_row  = wr_any ? wr_row : rd1_row;
+wire [4:0] a2_row  = wr_any ? wr_row : rd2_row;
+
+reg  [4:0] rd1_last, rd2_last, rd3_last;
+reg        ss_rd;
+reg  [2:0] ss_col;
+always @(posedge clk) begin
+	cp_wr       <= mclk_ce && row_copy && ~reset;
+	cp_row      <= row_sel;
+	cp_col      <= oamaddr_col;
+	cp_col_open <= col_open;
+	cp_masked   <= col_moved;
+	src_rd      <= copy_src;
+	tgt_rd      <= row_sel;
+	pw_cp       <= wr_cp;
+	pw_row      <= cp_row;
+	pw_data     <= cp_data;
+	rd1_last    <= a1_row;
+	rd2_last    <= a2_row;
+	rd3_last    <= rd3_row;
+
+	if (wr_ref)
+		ref_pend <= 0;
+	else if (cpu_pend && ~wr_ss && ~cp_wr && ~ref_pend)
+		cpu_pend <= 0;
+	if (ref_set) begin
+		ref_pend <= 1;
+		ref_addr <= refill_addr;
+		ref_byte <= (refill_addr[1:0] == 2'b10) ? (refill_din & 8'hE3) : refill_din;
+	end
+	if (cpu_set) begin
+		cpu_pend <= 1;
+		cpu_addr <= oam_wr_addr;
+		cpu_byte <= (oam_wr_addr[1:0] == 2'b10) ? (oam_din & 8'hE3) : oam_din; // attr has no bits 2-4
+	end
+
+	ss_rd  <= Savestate_OAMRdEn;
+	ss_col <= Savestate_OAMAddr[2:0];
+	if (ss_rd)
+		Savestate_OAMReadData <= q3b[{ss_col, 3'd0} +: 8];
+end
+
+dpram #(.widthad_a(5), .width_a(64)) oam_ram1 (
+	.clock_a(clk), .address_a(a1_row), .data_a(wr_data), .wren_a(wr_any), .byteena_a(wr_be), .q_a(q1a),
+	.clock_b(clk), .address_b(copy_src), .q_b(q1b)
+);
+dpram #(.widthad_a(5), .width_a(64)) oam_ram2 (
+	.clock_a(clk), .address_a(a2_row), .data_a(wr_data), .wren_a(wr_any), .byteena_a(wr_be), .q_a(q2a),
+	.clock_b(clk), .address_b(row_sel), .q_b(q2b)
+);
+dpram #(.widthad_a(5), .width_a(64)) oam_ram3 (
+	.clock_a(clk), .address_a(wr_row), .data_a(wr_data), .wren_a(wr_any), .byteena_a(wr_be), .q_a(),
+	.clock_b(clk), .address_b(rd3_row), .q_b(q3b)
+);
+
+// The rows as the dot strobe sees them, with a copy being written this clock already in place.
+wire [63:0] row1 = (wr_cp && cp_row == rd1_last) ? cp_data : q1a;
+wire [63:0] row2 = (wr_cp && cp_row == rd2_last) ? cp_data : q2a;
+wire [63:0] row3 = (wr_cp && cp_row == rd3_last) ? cp_data : q3b;
+wire  [7:0] oam_rd      = (oam_addr_write && ~refresh_step) ? row2[{oam_din[2:0], 3'd0} +: 8] : row1[{oam_addr[2:0], 3'd0} +: 8];
+wire  [7:0] oam_refresh = row2[{refresh_addr[2:0], 3'd0} +: 8];
+wire [31:0] oam_spr     = oam_addr[2] ? row1[63:32] : row1[31:0];
+wire [31:0] oam_spr_ex  = oam_addr_ex[0] ? row3[63:32] : row3[31:0];
 
 assign in_range = scanline[7:0] >= oam_dbus && scanline[7:0] < oam_dbus + (obj_size ? 16 : 8);
 
@@ -692,8 +796,6 @@ reg [8:0] last_y, last_tile, last_attr; // unused?
 reg [1:0] eval_count;
 reg sec_ovr;
 
-if (Savestate_OAMRdEn) Savestate_OAMReadData  <= oam[Savestate_OAMAddr];
-if (Savestate_OAMWrEn) oam[Savestate_OAMAddr] <= Savestate_OAMWriteData;
 
 if (reset) begin
 	oam_temp <= '{64{8'hFF}};
@@ -762,7 +864,7 @@ end else if (ce) begin
 			// During init, we hunt for the 8th sprite in OAM, so we know where to start for extra sprites
 			if (~&spr_counter) begin
 				oam_addr_ex <= oam_addr_ex + 1'd1;
-				if (scanline[7:0] >= oam[{oam_addr_ex, 2'b00}] && scanline[7:0] < oam[{oam_addr_ex, 2'b00}] + (obj_size ? 16 : 8))
+				if (scanline[7:0] >= oam_spr_ex[7:0] && scanline[7:0] < oam_spr_ex[7:0] + (obj_size ? 16 : 8))
 					spr_counter <= spr_counter + 1'b1;
 			end
 		end else if (cycle < 256) begin             // Evaluation State
@@ -771,21 +873,21 @@ end else if (ce) begin
 				// so extra sprite evaluation has to be done seperately.
 				if (&spr_counter && ~ex_ovr) begin
 					{ex_ovr, oam_addr_ex} <= oam_addr_ex + 7'd1;
-					if (scanline[7:0] >= oam[{oam_addr_ex, 2'b00}] &&
-						scanline[7:0] < oam[{oam_addr_ex, 2'b00}] + (obj_size ? 16 : 8)) begin
+					if (scanline[7:0] >= oam_spr_ex[7:0] &&
+						scanline[7:0] < oam_spr_ex[7:0] + (obj_size ? 16 : 8)) begin
 						if (oam_secondary_row_ex < 8) begin // Turbo style.
 							oam_secondary_row_ex <= oam_secondary_row_ex + 1'b1;
-							oam_temp[{oam_secondary_row_ex, 2'b00} + 6'd32] <= oam[{oam_addr_ex, 2'b00}];
-							oam_temp[{oam_secondary_row_ex, 2'b01} + 6'd32] <= oam[{oam_addr_ex, 2'b01}];
-							oam_temp[{oam_secondary_row_ex, 2'b10} + 6'd32] <= oam[{oam_addr_ex, 2'b10}];
-							oam_temp[{oam_secondary_row_ex, 2'b11} + 6'd32] <= oam[{oam_addr_ex, 2'b11}];
+							oam_temp[{oam_secondary_row_ex, 2'b00} + 6'd32] <= oam_spr_ex[7:0];
+							oam_temp[{oam_secondary_row_ex, 2'b01} + 6'd32] <= oam_spr_ex[15:8];
+							oam_temp[{oam_secondary_row_ex, 2'b10} + 6'd32] <= oam_spr_ex[23:16];
+							oam_temp[{oam_secondary_row_ex, 2'b11} + 6'd32] <= oam_spr_ex[31:24];
 						end
 					end
 				end
 
 				//On even cycles, data is read from (primary) OAM
 				if (!secondary_write) begin
-					oam_data <= is_pre_render ? oam_temp[oam_secondary_addr] : (oam[oam_read_addr] & (is_attr_byte ? 8'hE3 : 8'hFF));
+					oam_data <= is_pre_render ? oam_temp[oam_secondary_addr] : (oam_rd & (is_attr_byte ? 8'hE3 : 8'hFF));
 				end else begin
 					if (oam_wr_enabled && ~n_ovr) // The Attr byte of secondary OAM is NOT missing bits 4:2
 						oam_temp[oam_secondary_addr] <= oam_dbus;
@@ -828,14 +930,14 @@ end else if (ce) begin
 
 						// Some kludgy stuff for extra sprite evaluation
 						if (~oam_secondary_ovr) begin
-							last_y <= oam[{oam_addr[7:2], 2'b00}];
-							last_tile <= oam[{oam_addr[7:2], 2'b01}];
-							last_attr <= oam[{oam_addr[7:2], 2'b10}];
+							last_y <= oam_spr[7:0];
+							last_tile <= oam_spr[15:8];
+							last_attr <= oam_spr[23:16];
 							// Check for repeats to see if the game is trying to mask sprites
 							if (|oam_secondary_addr[4:2] &&
-								last_y == oam[{oam_addr[7:2], 2'b00}] &&
-								last_tile == oam[{oam_addr[7:2], 2'b01}] &&
-								last_attr == oam[{oam_addr[7:2], 2'b10}]) begin
+								last_y == oam_spr[7:0] &&
+								last_tile == oam_spr[15:8] &&
+								last_attr == oam_spr[23:16]) begin
 								repeat_count <= repeat_count + 3'd1;
 							end
 						end else begin
@@ -876,12 +978,12 @@ end else if (ce) begin
 			oam_data <= oam_temp[oam_secondary_addr];
 		end
 	end else begin
-		oam_data <= oam[oam_read_addr]; // Keep it available in case it's read
+		oam_data <= oam_rd; // Keep it available in case it's read
 	end
 
 	// The sprite fetch reads OAM2 through the row select; its read sees the enables at /CS rise.
 	if ((is_pre_render || visible) && cycle >= 9'd256 && cycle < 9'd320)
-		oam_data <= rendering_fetch ? oam_temp[{1'b0, oam_secondary_addr}] : oam[oam_read_addr];
+		oam_data <= rendering_fetch ? oam_temp[{1'b0, oam_secondary_addr}] : oam_rd;
 
 	// Once started, this continues regardless of rendering status.
 	if (|eval_count && secondary_write) begin // The evaluation counter and it's subsequent increment of the oam_secondary_address seems to increment even when not rendering
@@ -904,12 +1006,9 @@ end else if (ce) begin
 	// depending on the current status of sprite evaluation). This extends to DMA transfers via OAMDMA,
 	// since that uses writes to $2004. For emulation purposes, it is probably best to completely ignore
 	// writes during rendering.
-	if (oam_refill && ~rendering)
-		oam[refill_addr] <= (refill_addr[1:0] == 2'b10) ? (refill_din & 8'hE3) : refill_din;
 	if (oam_data_write) begin
 		refill_addr <= oam_wr_addr;
 		if (~rendering) begin
-			oam[oam_wr_addr] <= (oam_wr_addr[1:0] == 2'b10) ? (oam_din & 8'hE3) : oam_din; // attr has no bits 2-4
 			oam_data <= oam_din;
 			if (~refresh_line)
 				oam_addr <= oam_addr + 1'b1;
@@ -933,7 +1032,7 @@ end else if (ce) begin
 	// OAMADDR leads the 2C07's by a dot everywhere else; the refresh step does not, so the OAM bus
 	// takes the stepped row at once.
 	if (refresh_step)
-		oam_data <= oam[refresh_addr];
+		oam_data <= oam_refresh;
 
 	// Clearing takes precedence over setting
 	if (clear_secondary_addr) begin
@@ -943,13 +1042,8 @@ end else if (ce) begin
 
 end
 
-if (mclk_ce && row_copy && ~reset) begin
-	for (c = 0; c < 8; c = c + 1)
-		for (b = 0; b < 8; b = b + 1)
-			if (~col_moved || oamaddr_col != c[2:0] || agree[b])
-				oam[{row_sel, c[2:0]}][b] <= copy_row[c * 8 + b];
+if (mclk_ce && row_copy && ~reset)
 	oam_temp[{1'b0, row_sel}] <= oam_temp[{1'b0, copy_src}];
-end
 end // End Always
 
 endmodule
@@ -1207,10 +1301,9 @@ module PaletteRam
 	input write,
 	input [1:0] extra_bits,
 	input reset,
-	input rendering,
-	input c_corrupt,
-	input [4:0] raw_addr,
-	input in_range,
+	input corrupt,          // the read address changed from src to dst after this dot's row opened
+	input [4:0] src,
+	input [4:0] dst,
 	// savestates
 	input [63:0]  SaveStateBus_Din,
 	input [ 9:0]  SaveStateBus_Adr,
@@ -1244,11 +1337,16 @@ reg [5:0] palette [32];
 //};
 
 // If 0x0,4,8,C: mirror every 0x10
-wire corrupting = old_rendering && ~rendering && c_corrupt && in_range;
 wire [4:0] addr2 = (addr[1:0] == 0) ? {1'b0, addr[3:0]} : addr;
-wire [4:0] addr3 = corrupting ? {addr2[4], raw_addr[3:2], addr2[1:0]} : addr2;
 
-assign dout = palette[addr3];
+assign dout = palette[addr2];
+
+// A row line selects bits 4, 1 and 0 and holds every column; bits 3-2 pick the column on the data
+// line. When the row changes mid-read, the data line copies src into dst. With no address bit
+// rising, the old row stays open long enough to copy into dst's whole row, column by column.
+wire [4:0] src2 = (src[1:0] == 0) ? {1'b0, src[3:0]} : src;
+wire [4:0] dst2 = (dst[1:0] == 0) ? {1'b0, dst[3:0]} : dst;
+wire       row_copy = ~|({dst2[4], dst2[1:0]} & ~{src2[4], src2[1:0]});
 
 assign SS_PAL_BACK[0][ 5: 0] = palette[ 0]; assign SS_PAL_BACK[1][ 5: 0] = palette[1 ]; assign SS_PAL_BACK[2][ 5: 0] = palette[2 ]; assign SS_PAL_BACK[3][ 5: 0] = palette[3 ];
 assign SS_PAL_BACK[0][13: 8] = palette[ 4]; assign SS_PAL_BACK[1][13: 8] = palette[5 ]; assign SS_PAL_BACK[2][13: 8] = palette[6 ]; assign SS_PAL_BACK[3][13: 8] = palette[7 ];
@@ -1259,7 +1357,7 @@ assign SS_PAL_BACK[0][45:40] = palette[20]; assign SS_PAL_BACK[1][45:40] = palet
 assign SS_PAL_BACK[0][53:48] = palette[24]; assign SS_PAL_BACK[1][53:48] = palette[25]; assign SS_PAL_BACK[2][53:48] = palette[26]; assign SS_PAL_BACK[3][53:48] = palette[27];
 assign SS_PAL_BACK[0][61:56] = palette[28]; assign SS_PAL_BACK[1][61:56] = palette[29]; assign SS_PAL_BACK[2][61:56] = palette[30]; assign SS_PAL_BACK[3][61:56] = palette[31];
 
-reg old_rendering;
+integer c;
 
 always @(posedge clk) if (reset) begin
 	palette[ 0] <= SS_PAL[0][ 5: 0]; palette[1 ] <= SS_PAL[1][ 5: 0]; palette[2 ] <= SS_PAL[2][ 5: 0]; palette[3 ] <= SS_PAL[3][ 5: 0];
@@ -1275,10 +1373,11 @@ end else if (ce) begin
 		palette[addr2] <= din;
 	end
 
-	old_rendering <= rendering;
-
-	if (corrupting) begin
-		palette[{addr2[4], raw_addr[3:0]}] <= palette[{addr2[4], raw_addr[3:2], addr2[1:0]}];
+	if (corrupt) begin
+		if (row_copy)
+			for (c = 0; c < 4; c = c + 1)
+				palette[{dst2[4] & |dst2[1:0], c[1:0], dst2[1:0]}] <= palette[{src2[4] & |src2[1:0], c[1:0], src2[1:0]}];
+		palette[dst2] <= palette[src2];
 	end
 end
 
@@ -1836,6 +1935,7 @@ OAMEval spriteeval (
 	.oam_addr_write    ((pal_or_dendy ? wr_dot : wr_at_ce) && wr_ain == 3'd3),
 	.oam_data_write    (wr_dot && wr_ain == 3'd4 && ~w4_lost),
 	.oam_din           (wr_data),
+	.oam_din_next      ((mclk_ce && sel) ? din : wr_data),
 	.oam_refill        (oam_refill),
 	.refill_din        (din),
 	.in_range          (in_range),
@@ -2133,6 +2233,27 @@ wire [4:0] pram_addr = is_rendering && in_visible_frame ? pixel : (pal_writes_va
 
 wire in_rendering_frame = scanline < 240 || is_pre_render_line;
 
+// Turning rendering off moves the palette read from the pixel to v[4:0] through a slow select.
+// When /CS rises a master before the dot strobe, the select lands after the next dot's row has
+// opened, and that row takes the pixel's entry. Bit 4 is latched after the select and keeps the pixel's.
+wire pal_in_range = attribute_read ? (&{vram[13:12], vram_a[11:8]}) : (&vram[13:8]);
+wire pal_off_wr = wr_end && wr_ain == 3'd1 && rendering_cs && ~(|wr_data[4:3] & ~clear) && sys_type == 2'b00;
+reg  pal_off_late, pal_off_dot;
+reg  [4:0] pal_pixel;
+always @(posedge clk)
+	if (reset) begin
+		pal_off_late <= 0;
+		pal_off_dot  <= 0;
+	end else if (mclk_ce) begin
+		if (dot_late)
+			pal_off_late <= pal_off_wr;
+		if (pal_off_wr)
+			pal_pixel <= (is_rendering && in_visible_frame) ? pixel : 5'd0;
+		if (ce)
+			pal_off_dot <= pal_off_late;
+	end
+wire pal_corrupt = ce && in_rendering_frame && pal_in_range && pal_off_dot;
+
 PaletteRam palette_ram(
 	.clk          (clk),
 	.reset        (reset),
@@ -2141,11 +2262,9 @@ PaletteRam palette_ram(
 	.din          (ppu_dbus[5:0]),  // Value to write
 	.dout         (color2),    // Output color
 	.write        (vram_w_ppudata && pal_writes_valid), // Condition for writing
-	// Palette corruption signals
-	.rendering    (rendering_enabled),
-	.c_corrupt    (attribute_read ? (&{vram[13:12], vram_a[11:8]}) : &vram[13:8]), // Corrupt palette writes
-	.raw_addr     (vram[4:0]),
-	.in_range     (in_rendering_frame),
+	.corrupt      (pal_corrupt),
+	.src          (pal_pixel),
+	.dst          ({pal_pixel[4], vram[3:0]}),
 	// savestates
 	.SaveStateBus_Din  (SaveStateBus_Din ),
 	.SaveStateBus_Adr  (SaveStateBus_Adr ),

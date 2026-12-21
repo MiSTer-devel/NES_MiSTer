@@ -76,19 +76,6 @@ function automatic logic [1:0] step_shift(input logic [2:0] step);
 	endcase
 endfunction
 
-// Lattice products: floor shift after a bias of -1, on forward products only when K is negative
-// and on every backward product
-function automatic logic signed [12:0] kmul_fwd(input logic signed [7:0] k, input logic signed [11:0] v);
-	logic signed [20:0] p;
-	p = 21'(k * v) - 21'(k < 0);
-	kmul_fwd = 13'(p >>> 7);
-endfunction
-
-function automatic logic signed [12:0] kmul_back(input logic signed [7:0] k, input logic signed [11:0] v);
-	logic signed [20:0] p;
-	p = 21'(k * v) - 21'sd1;
-	kmul_back = 13'(p >>> 7);
-endfunction
 
 // Stage sums wrap to 12 bits
 /* verilator lint_off UNUSEDSIGNAL */
@@ -160,12 +147,20 @@ wire  [5:0]  st = r.fc[5:0] - 6'd17;
 
 // Decoding ROM, 312 x 8, one clk_sys of read latency
 logic [7:0]  drom_q;
-spram #(.addr_width(9), .data_width(8), .mem_name("M50805")) decode_rom (
-	.clock   (clk),
-	.address (drom_wr ? drom_waddr : r.drom_addr),
-	.data    (drom_wdata),
-	.wren    (drom_wr),
-	.q       (drom_q)
+dpram #(.widthad_a(9)) decode_rom (
+	.clock_a   (clk),
+	.address_a (drom_waddr),
+	.wren_a    (drom_wr),
+	.byteena_a (1'b1),
+	.data_a    (drom_wdata),
+	.q_a       (),
+
+	.clock_b   (clk),
+	.address_b (r.drom_addr),
+	.wren_b    (1'b0),
+	.byteena_b (1'b1),
+	.data_b    (8'h00),
+	.q_b       (drom_q)
 );
 
 function automatic logic [8:0] table_base(input logic [3:0] j);
@@ -191,8 +186,12 @@ wire        exc_now = r.exc_on || r.slot == 8'd2;
 wire        fire = r.have_last ? r.elapsed > 8'(r.cur[1]) : r.slot == 8'd15;
 wire [3:0]  lt = 4'(st - 6'd13);             // lattice tick for st 13..28
 wire [2:0]  li = 3'd7 - lt[3:1];             // stage index, two products per stage
-wire signed [12:0] lat_a = kmul_fwd(8'(r.cur[4'd2 + {1'b0, li}]), r.b[li]);
-wire signed [12:0] lat_b = kmul_back(8'(r.cur[4'd2 + {1'b0, li}]), r.u);
+// One multiplier: even ticks take the forward product K x b, odd ticks the backward product K x u.
+// Both floor after a bias of -1, the forward one only when K is negative.
+wire signed [7:0]  lat_k = 8'(r.cur[4'd2 + {1'b0, li}]);
+wire signed [11:0] lat_v = lt[0] ? r.u : r.b[li];
+wire signed [20:0] lat_p = 21'(lat_k * lat_v) - 21'(lt[0] || lat_k < 0);
+wire signed [12:0] lat_m = 13'(lat_p >>> 7);
 wire signed [8:0]  e_val = $signed(r.cur[0]);
 
 // ---------------------------------------------------------------------------------------------
@@ -377,9 +376,9 @@ always_ff @(posedge clk) begin
 				// st 13..28: lattice, stage 8 down to 1; one product per clock
 				if (st >= 6'd13 && st <= 6'd28) begin
 					if (!lt[0])
-						r.u <= wrap12(14'(r.u) - 14'(lat_a));
+						r.u <= wrap12(14'(r.u) - 14'(lat_m));
 					else if (li != 3'd7)
-						r.b[li + 3'd1] <= wrap12(14'($signed(r.b[li])) + 14'(lat_b));
+						r.b[li + 3'd1] <= wrap12(14'($signed(r.b[li])) + 14'(lat_m));
 				end
 
 				// st 29: store the output sample

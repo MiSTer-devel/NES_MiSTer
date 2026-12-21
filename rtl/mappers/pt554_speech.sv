@@ -125,12 +125,13 @@ wire signed [23:0] f_hp   = f_rc_n - f_lp_n - (f_bp - (f_bp >>> 4));       // da
 wire signed [23:0] f_bp_n = f_bp + svf_f(f_hp);
 wire signed [20:0] f_out  = 21'(f_lp >>> 3);
 
-// Savestate: chip registers, then this board's, across SNDMAP registers
-localparam int BOARD_BITS = 24 + 1 + 4 + 24 + 24 + 24;
+// Savestate: chip registers, then this board's, across SNDMAP registers. The resonator phase and
+// the filter settle within a frame, so they are not kept.
+localparam int BOARD_BITS = 1 + 4;
 localparam int SS_REGS    = (SS_BITS + BOARD_BITS + 63) / 64;
 localparam int SS_PAD     = SS_REGS * 64 - SS_BITS - BOARD_BITS;
 
-wire [SS_REGS*64-1:0] ss_live = {{SS_PAD{1'b0}}, xin_acc, xin_hi, latch, f_rc, f_lp, f_bp, chip_ss_dout};
+wire [SS_REGS*64-1:0] ss_live = {{SS_PAD{1'b0}}, xin_hi, latch, chip_ss_dout};
 wire [SS_REGS*64-1:0] ss_saved;
 wire [SS_REGS*64-1:0] ss_bus;
 
@@ -155,7 +156,7 @@ always_ff @(posedge clk) begin
 	ce_f <= 1'b0;
 	ce_r <= 1'b0;
 	if (ss_load) begin
-		{xin_acc, xin_hi, latch, f_rc, f_lp, f_bp} <= ss_saved[SS_BITS +: BOARD_BITS];
+		{xin_hi, latch} <= ss_saved[SS_BITS +: BOARD_BITS];
 	end else if (reset) begin
 		latch <= 4'hF;
 		f_rc  <= 24'sd0;

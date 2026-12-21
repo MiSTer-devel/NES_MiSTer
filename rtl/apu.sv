@@ -1072,7 +1072,11 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 	logic [84:0] tri_ss;
 	logic [66:0] noi_ss;
 	wire [319:0] SS_CHAN;
-	wire [319:0] SS_CHAN_BACK = {18'd0, noi_ss, tri_ss, sq2_ss, sq1_ss};
+	// The MMC5 has no triangle, noise or sweep; their saved bits stay zero there so they trim away
+	localparam [74:0] SQ_NO_SWEEP = {{61{1'b1}}, 12'd0, 2'b11};
+	wire [319:0] chan_keep    = MMC5 ? {170'd0, SQ_NO_SWEEP, SQ_NO_SWEEP} : {320{1'b1}};
+	wire [319:0] SS_CHAN_BACK = {18'd0, noi_ss, tri_ss, sq2_ss, sq1_ss} & chan_keep;
+	wire [319:0] SS_CHAN_IN   = SS_CHAN & chan_keep;
 	eReg_SavestateV #(SSREG_INDEX_CH1, SSREG_DEFAULT_APU_CH1) iREG_SAVESTATE_APU_CH1 (clk, SaveStateBus_Din, SaveStateBus_Adr, SaveStateBus_wren, SaveStateBus_rst, SaveStateBus_wired_or[3], SS_CHAN_BACK[ 63:  0], SS_CHAN[ 63:  0]);
 	eReg_SavestateV #(SSREG_INDEX_CH2, SSREG_DEFAULT_APU_CH2) iREG_SAVESTATE_APU_CH2 (clk, SaveStateBus_Din, SaveStateBus_Adr, SaveStateBus_wren, SaveStateBus_rst, SaveStateBus_wired_or[4], SS_CHAN_BACK[127: 64], SS_CHAN[127: 64]);
 	eReg_SavestateV #(SSREG_INDEX_CH3, SSREG_DEFAULT_APU_CH3) iREG_SAVESTATE_APU_CH3 (clk, SaveStateBus_Din, SaveStateBus_Adr, SaveStateBus_wren, SaveStateBus_rst, SaveStateBus_wired_or[5], SS_CHAN_BACK[191:128], SS_CHAN[191:128]);
@@ -1174,7 +1178,7 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 
 	always_ff @(posedge clk) begin
 		if (reset)
-			lock <= SS_APU[11];
+			lock <= SS_APU[11] & ~MMC5;
 		else if (w401a)
 			lock <= DIN[7];
 	end
@@ -1216,7 +1220,7 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 		.Sample       (Sq1Sample),
 		.IsNonZero    (Sq1NonZero),
 		.ss_load      (SaveStateBus_load),
-		.ss_in        (SS_CHAN[74:0]),
+		.ss_in        (SS_CHAN_IN[74:0]),
 		.ss_out       (sq1_ss)
 	);
 
@@ -1241,7 +1245,7 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 		.Sample       (Sq2Sample),
 		.IsNonZero    (Sq2NonZero),
 		.ss_load      (SaveStateBus_load),
-		.ss_in        (SS_CHAN[149:75]),
+		.ss_in        (SS_CHAN_IN[149:75]),
 		.ss_out       (sq2_ss)
 	);
 
@@ -1265,8 +1269,8 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 		.Sample       (TriSample),
 		.Level        (TriLevel),
 		.IsNonZero    (TriNonZero),
-		.ss_load      (SaveStateBus_load),
-		.ss_in        (SS_CHAN[234:150]),
+		.ss_load      (SaveStateBus_load & ~MMC5),
+		.ss_in        (SS_CHAN_IN[234:150]),
 		.ss_out       (tri_ss)
 	);
 
@@ -1289,8 +1293,8 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 		.lock         (lock),
 		.Sample       (NoiSample),
 		.IsNonZero    (NoiNonZero),
-		.ss_load      (SaveStateBus_load),
-		.ss_in        (SS_CHAN[301:235]),
+		.ss_load      (SaveStateBus_load & ~MMC5),
+		.ss_in        (SS_CHAN_IN[301:235]),
 		.ss_out       (noi_ss)
 	);
 
