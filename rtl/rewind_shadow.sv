@@ -6,11 +6,13 @@
 //
 //   1. Continuously snoops SDRAM writes (ch0/ch1/ch2) into 4 on-chip M10K
 //      shadow BRAMs (32K CHR-RAM, 2K CHR-VRAM, 2K CPU-RAM, 32K CARTRAM).
-//   2. On a rewind capture request, waits for deep VBlank (scanline 250..258)
-//      and asserts an atomic 264-clock (12.29 us) micro-freeze to copy the
-//      64x64-bit internal state bus and 256-byte OAM into local BRAM.
-//      Because corepause_active is never asserted and div_sys stays phase-locked,
-//      0 video frames are dropped and HDMI/CRT geometry remains bit-exact.
+//   2. On a rewind capture request, waits for scanline 240 (ppu_cycle 2..52;
+//      plus PAL fallback scanline 258, ppu_cycle < 250) and asserts an atomic
+//      288-clock (13.41 us = 72 PPU dots) micro-freeze to copy the 64x64-bit
+//      internal state bus and 256-byte OAM into local BRAM. While frozen and
+//      during the 864-clock /3-PPU /9-CPU catch-up (288 PPU dots total),
+//      div_sys free-runs and clockgen_pause drives video sync so ce_pix and
+//      CRT/HDMI HSync/VSync remain 100% continuous with zero phase jitter.
 //   3. Immediately resumes the NES while streaming the snapshot from shadow
 //      BRAMs to DDR3 (~2.2-4.1 ms). Any live CPU/PPU writes during streaming
 //      record their pre-write (T0) byte onto a 4096-entry LIFO undo stack.
@@ -34,7 +36,7 @@ module rewind_shadow (
 	input             rewind_chr_32k,
 	output            busy,
 
-	// Atomic 264-clock VBlank micro-freeze handshake with rtl/nes.v clockgen
+	// Atomic 288-clock micro-freeze handshake with rtl/nes.v clockgen
 	input             snap_can_enter,
 	output reg        snap_req  = 1'b0,
 	output reg        snap_hold = 1'b0,
@@ -377,10 +379,10 @@ module rewind_shadow (
 					end
 				end
 
-				// Exact 264-clock atomic VBlank capture (1 entry edge + 263 held edges):
+				// Exact 288-clock atomic capture (1 entry edge + 287 held edges = 72 PPU dots):
 				// - Reads all 256 OAM bytes (1-cycle latency in ppu.sv)
 				// - Reads all 64 internal savestate registers (combinational bus_dout)
-				// - Releases NES clocks and enables LIFO undo tracking simultaneously
+				// - Releases NES clocks into 864-clock catch-up and enables LIFO undo tracking
 				ST_FREEZE: begin
 					if (freeze_cnt < 9'd255)
 						oam_addr <= oam_addr + 8'd1;
@@ -404,7 +406,7 @@ module rewind_shadow (
 							bus_active <= 1'b0;
 					end
 
-					if (freeze_cnt == 9'd262) begin
+					if (freeze_cnt == 9'd286) begin
 						snap_hold     <= 1'b0;
 						undo_en       <= 1'b1;
 						undo_ptr      <= 13'd0;

@@ -238,14 +238,25 @@ wire fds_eject_cart;
 // master cycles and low for 6 master cycles. It is considered active when low or "even".
 reg odd_or_even = 1; // 1 == odd, 0 == even
 
-// Clock Dividers
-localparam div_cpu_n = 5'd12;
-localparam div_ppu_n = 3'd4;
+// Shadow-BRAM zero-hitch rewind capture freeze + /3-PPU /9-CPU catch-up control
+wire       shadow_snap_req;
+wire       shadow_snap_hold;
+wire       shadow_snap_can_enter;
+wire       shadow_snap_enter = shadow_snap_req && shadow_snap_can_enter;
+reg        shadow_catchup     = 1'b0;
+reg  [8:0] shadow_catchup_cnt = 9'd0;
+wire       shadow_video_hold  = shadow_snap_hold || shadow_snap_enter || shadow_catchup;
+
+// Clock Dividers (normal: /12 CPU, /4 PPU; shadow catch-up: /9 CPU, /3 PPU)
+localparam [2:0] div_ppu_norm = 3'd4;
+wire [4:0] div_cpu_n = shadow_catchup ? 5'd9 : 5'd12;
+wire [2:0] div_ppu_n = shadow_catchup ? 3'd3 : 3'd4;
 
 // Counters
 reg [4:0] div_cpu = 5'd1;
 reg [2:0] div_ppu = 3'd1;
 reg [1:0] div_sys = 2'd0;
+wire [1:0] div_sys_next = div_sys + 2'd1;
 
 // CE's
 wire cpu_ce  = (div_cpu == div_cpu_n);
@@ -289,20 +300,26 @@ reg skip_pause_ce          = 0;
 reg  [7:0] corepause_delay = 8'd0;
 reg  [2:0] div_ppu_pause = 0;
 wire skip_pixel_pause;
-wire ppu_ce_pause = corepause_active ? (div_ppu_pause == div_ppu_n) : ppu_ce;
+wire ppu_ce_pause = corepause_active  ? (div_ppu_pause == div_ppu_norm) :
+                    shadow_video_hold ? (div_sys == 2'd3) :
+                                        ppu_ce;
 wire render_ena;
 wire [8:0] cycle_paused;
 wire [8:0] scanline_paused;
 wire       is_in_vblank_paused;
 wire       evenframe;
 wire       evenframe_paused;
+wire       hsync_paused;
+wire       vsync_paused;
+wire       hblank_paused;
+wire       vblank_paused;
+wire       ppu_hsync;
+wire       ppu_vsync;
+wire       ppu_hblank;
+wire       ppu_vblank;
 
 assign corepaused = corepause_active;
 assign refresh    = corepause_active_delay && ppu_ce_pause;
-
-wire shadow_snap_req;
-wire shadow_snap_hold;
-wire shadow_snap_can_enter;
 
 always @(posedge clk) begin
 	if (reset_nes) hold_reset <= 1;
@@ -336,7 +353,7 @@ always @(posedge clk) begin
 
 	if ((((skip_pixel && ~corepause_active) || (skip_pixel_pause && corepause_active)) && (faux_pixel_cnt == 0)) && !dejitter_timing) begin
 		freeze_clocks <= 1'b1;
-		faux_pixel_cnt <= {div_ppu_n - 1'b1, 1'b0} + 1'b1;
+		faux_pixel_cnt <= {div_ppu_norm - 3'd1, 1'b0} + 1'b1;
 	end
 
 
@@ -350,36 +367,49 @@ always @(posedge clk) begin
 		bootvector_flag <= 0;
 	end
 
-	// Realign if the system type changes.
-	last_sys_type <= sys_type;
-	if (last_sys_type != sys_type) begin
-		div_cpu <= 5'd1;
-		div_ppu <= 3'd1;
-		div_sys <= 0;
-		cpu_tick_count <= 0;
-	end
-
 	// pause
 	if (ppu_ce_pause) skip_pause_ce <= 0; // must skip the first CE after pause to sync back to correct ppu
 
 	if (reset_nes) begin
 		corepause_active       <= 0;
 		corepause_active_delay <= 0;
+		skip_pause_ce          <= 0;
+		shadow_catchup         <= 1'b0;
+		shadow_catchup_cnt     <= 9'd0;
+		// Realign dividers to free-running div_sys if reset aborts shadow freeze/catch-up
+		// (div_sys must keep running during reset_nes for GameLoader and video.sv hold_reset).
+		if (shadow_catchup || shadow_snap_hold || shadow_snap_enter) begin
+			div_cpu        <= {3'd0, div_sys_next} + 5'd1;
+			div_ppu        <= {1'b0, div_sys_next} + 3'd1;
+			ppu_tick       <= 2'd0;
+			cpu_tick_count <= 3'd0;
+		end
 	end else begin
-		if (corepause_active || (pausecore && div_cpu == 5'd1 && div_ppu == 3'd1 && div_sys == 0 && cpu_tick_count == 0 && ~freeze_clocks && is_in_vblank_paused && ~pause_cpu && cpu_Instrnew)) begin
+		if (corepause_active || (pausecore && div_cpu == 5'd1 && div_ppu == 3'd1 && div_sys == 0 && cpu_tick_count == 0 && ~freeze_clocks && is_in_vblank_paused && ~pause_cpu && cpu_Instrnew && ~shadow_snap_hold && ~shadow_catchup && ~shadow_snap_enter)) begin
 			div_cpu           <= 5'd1;
 			div_ppu           <= 3'd1;
 			div_sys           <= 0;
 			cpu_tick_count    <= 0;
 			corepause_active  <= 1;
 			div_ppu_pause     <= div_ppu + 3'd1;
-		end else if (shadow_snap_hold || (shadow_snap_req && shadow_snap_can_enter)) begin
-			// Atomic 264-clock (12.29 us) VBlank micro-freeze for zero-hitch shadow capture.
-			// Holds div_cpu=2, div_ppu=2, div_sys=1 so ce_pix stays 0 and releases 100% phase-locked.
-			div_cpu           <= 5'd2;
-			div_ppu           <= 3'd2;
-			div_sys           <= 2'd1;
-			cpu_tick_count    <= 3'd0;
+		end else if (shadow_snap_hold || shadow_snap_enter) begin
+			// Atomic 288-clock (13.41 us = 72 PPU dots) micro-freeze for zero-hitch shadow capture.
+			// div_sys keeps free-running so ce_pix and CRT HSync/VSync remain 100% continuous;
+			// clockgen_pause drives video timing while NES clocks hold at div_cpu=1, div_ppu=1,
+			// then shadow_catchup runs 288 PPU ticks at /3 PPU, /9 CPU (864 clocks) to relock exact.
+			div_cpu            <= 5'd1;
+			div_ppu            <= 3'd1;
+			ppu_tick           <= 2'd0;
+			cpu_tick_count     <= 3'd0;
+			shadow_catchup     <= 1'b1;
+			shadow_catchup_cnt <= 9'd0;
+		end else if (shadow_catchup && ppu_ce) begin
+			if (shadow_catchup_cnt == 9'd287) begin
+				shadow_catchup     <= 1'b0;
+				shadow_catchup_cnt <= 9'd0;
+			end else begin
+				shadow_catchup_cnt <= shadow_catchup_cnt + 9'd1;
+			end
 		end
 
 		if (corepause_active) begin
@@ -390,7 +420,7 @@ always @(posedge clk) begin
 				corepause_active_delay <= 1;
 			end
 
-			if (~freeze_clocks | ~(div_ppu_pause == (div_ppu_n - 1'b1))) begin
+			if (~freeze_clocks | ~(div_ppu_pause == (div_ppu_norm - 1'b1))) begin
 				div_ppu_pause <= ppu_ce_pause ? 3'd1 : div_ppu_pause + 3'd1;
 				if (~pausecore && ppu_ce_pause && (cycle_paused == ppu_cycle) && (scanline_paused == scanline_ppu) && (evenframe == evenframe_paused)) begin
 					corepause_active       <= 0;
@@ -401,6 +431,18 @@ always @(posedge clk) begin
 		end else begin
 			corepause_delay <= 8'd0;
 		end
+	end
+
+	// Realign if the system type changes.
+	last_sys_type <= sys_type;
+	if (last_sys_type != sys_type) begin
+		div_cpu            <= 5'd1;
+		div_ppu            <= 3'd1;
+		div_sys            <= 0;
+		cpu_tick_count     <= 0;
+		ppu_tick           <= 2'd0;
+		shadow_catchup     <= 1'b0;
+		shadow_catchup_cnt <= 9'd0;
 	end
 
 end
@@ -423,7 +465,11 @@ ClockGen clockgen_pause(
 	//.is_pre_render       (is_pre_render_line),
 	.short_frame         (skip_pixel_pause),
 	//.is_vbe_sl           (is_vbe_sl)
-	.evenframe           (evenframe_paused)
+	.evenframe           (evenframe_paused),
+	.hsync               (hsync_paused),
+	.vsync               (vsync_paused),
+	.hblank              (hblank_paused),
+	.vblank              (vblank_paused)
 );
 
 /**********************************************************/
@@ -588,7 +634,7 @@ VsCoinInput vs_coin_input
 	.reset(reset),
 	.enable(vs_mode),
 	.ppu_ce(ppu_ce),
-	.vblank(vblank),
+	.vblank(ppu_vblank),
 	.coin_button(fds_eject),
 	.dip_switches(vs_dip_switches),
 	.protection_type(mapper_flags[52:49]),
@@ -635,8 +681,13 @@ wire [7:0] chr_from_ppu;        // Data from PPU to VRAM
 wire [7:0] chr_to_ppu;
 wire [8:0] ppu_cycle;
 wire [8:0] scanline_ppu;
-assign cycle = use_fake_h ? 9'd340 : (corepause_active) ? cycle_paused : ppu_cycle;
-assign scanline = (corepause_active) ? scanline_paused : scanline_ppu;
+wire       use_paused_video = corepause_active || shadow_video_hold;
+assign cycle    = use_fake_h ? 9'd340 : use_paused_video ? cycle_paused    : ppu_cycle;
+assign scanline =                       use_paused_video ? scanline_paused : scanline_ppu;
+assign hsync    =                       use_paused_video ? hsync_paused    : ppu_hsync;
+assign vsync    =                       use_paused_video ? vsync_paused    : ppu_vsync;
+assign hblank   =                       use_paused_video ? hblank_paused   : ppu_hblank;
+assign vblank   =                       use_paused_video ? vblank_paused   : ppu_vblank;
 
 wire signed [23:0] ppu_pin_a, ppu_pin_b;
 
@@ -672,10 +723,10 @@ PPU ppu(
 	.mask             (mask),
 	.render_ena_out   (render_ena),
 	.evenframe        (evenframe),
-	.hblank           (hblank),
-	.vblank           (vblank),
-	.hsync            (hsync),
-	.vsync            (vsync),
+	.hblank           (ppu_hblank),
+	.vblank           (ppu_vblank),
+	.hsync            (ppu_hsync),
+	.vsync            (ppu_vsync),
 	.composite_a      (ppu_pin_a),
 	.composite_b      (ppu_pin_b),
 	// savestates
@@ -733,7 +784,7 @@ cart_top multi_mapper (
 	.reset             (reset_noSS),
 	.vs_mode           (vs_mode),
 	.flags             (mapper_flags),            // iNES header data (use 0 while loading)
-	.paused            (freeze_clocks),
+	.paused            (freeze_clocks | shadow_snap_hold),
 	// Cart pins (slightly abstracted)
 	.ce                (cart_ce & ~reset_noSS),   // M2 (held in high impedance during reset)
 	.cpu_ce            (cpu_ce),                  // Serves as M2 Inverted
@@ -961,11 +1012,13 @@ wire        ss_ddram_rnw;
 wire        ss_ddram_ena;
 wire  [7:0] ss_ddram_be;
 
-assign shadow_snap_can_enter = (div_cpu == 5'd1) && (div_ppu == 3'd1) && (div_sys == 2'd0) &&
+assign shadow_snap_can_enter = rewind_on &&
+                               (div_cpu == 5'd1) && (div_ppu == 3'd1) && (div_sys == 2'd0) &&
                                (cpu_tick_count == 3'd0) && ~freeze_clocks && ~corepause_active &&
+                               ~skip_pause_ce && ~shadow_catchup &&
                                ~pausecore && ~pause_cpu && cpu_Instrnew &&
-                               ((scanline_ppu == 9'd240) || ((scanline_ppu >= 9'd258) && (scanline_ppu <= 9'd260))) &&
-                               (ppu_cycle < 9'd250);
+                               (((scanline_ppu == 9'd240) && (ppu_cycle >= 9'd2) && (ppu_cycle <= 9'd52)) ||
+                                ((sys_type == 2'b01) && (scanline_ppu == 9'd258) && (ppu_cycle < 9'd250)));
 
 wire use_shadow_save = savestate_is_rewind && ~rewind_full_cram;
 wire ss_save_req     = savestate_savestate && ~use_shadow_save;
@@ -1071,7 +1124,7 @@ savestates savestates (
 
 rewind_shadow rewind_shadow (
 	.clk            (clk),
-	.reset          (reset_nes),
+	.reset          (reset_nes || (last_sys_type != sys_type)),
 
 	.save_req       (shadow_save_req),
 	.rewind_on      (rewind_on),
@@ -1123,7 +1176,7 @@ statemanager #(58720256, 33554432) statemanager (
 
 	.sleep_rewind        (sleep_rewind),
 	.frame_top           (scanline_ppu == 9'd0),
-	.vblank              (vblank),
+	.vblank              (ppu_vblank),
 	.corepaused          (corepause_active),
 
 	.request_savestate   (savestate_savestate),

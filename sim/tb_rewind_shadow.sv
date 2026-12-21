@@ -5,7 +5,7 @@
 // Verifies rtl/rewind_shadow.sv bit-for-bit:
 //   Test A: SDRAM write snooping across ch0/ch1/ch2 (including simultaneous
 //           ch0_wr + ch1_wr rising edges on the exact same clock)
-//   Test B: Exact 264-clock VBlank micro-freeze, OAM/internals capture,
+//   Test B: Exact 288-clock micro-freeze (72 PPU dots), OAM/internals capture,
 //           background DDR3 streaming + LIFO undo rollback under heavy live
 //           multi-writes (V0 -> V1 -> V2 -> V3) to all 4 RAM regions!
 //   Test C: Subsequent CHR-ROM snapshot sees the latest live (V3) state and
@@ -237,18 +237,18 @@ module tb_rewind_shadow;
 		tick(1);
 		snap_can_enter <= 1'b0;
 
-		// Measure exact snap_hold duration (1 entry edge + 263 held edges = 264 total)
+		// Measure exact snap_hold duration (1 entry edge + 287 held edges = 288 total)
 		hold_cycles = 0;
 		while (!snap_hold) tick(1);
 		while (snap_hold) begin
 			hold_cycles = hold_cycles + 1;
 			tick(1);
 		end
-		if (hold_cycles !== 263) begin
-			$display("FAIL: Expected 263 snap_hold clocks (264 total frozen), got %0d!", hold_cycles);
+		if (hold_cycles !== 287) begin
+			$display("FAIL: Expected 287 snap_hold clocks (288 total frozen), got %0d!", hold_cycles);
 			$fatal(1);
 		end
-		$display("  [OK] Atomic VBlank micro-freeze = %0d + 1 = 264 clocks", hold_cycles);
+		$display("  [OK] Atomic micro-freeze = %0d + 1 = 288 clocks (72 PPU dots)", hold_cycles);
 
 		// IMMEDIATELY bombard all 4 RAM regions with rapid V0->V1->V2->V3 writes
 		// while rewind_shadow is streaming in the background!
