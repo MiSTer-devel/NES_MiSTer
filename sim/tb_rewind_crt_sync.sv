@@ -42,35 +42,12 @@ module tb_clockgen (
 	reg       is_even_frame;
 	reg       is_pre_render;
 	reg       skip_next;
-	reg [8:0] vblank_start_sl;
-	reg [8:0] vblank_end_sl;
-	reg [8:0] vsync_start_sl;
-	reg       skip_en;
+	wire [8:0] vblank_start_sl = (sys_type == 2'b10) ? 9'd291 : 9'd241;
+	wire [8:0] vblank_end_sl   = (sys_type == 2'b00 || sys_type == 2'b11) ? 9'd260 : 9'd310;
+	wire [8:0] vsync_start_sl  = (sys_type == 2'b00 || sys_type == 2'b11) ? 9'd244 : 9'd269;
+	wire       skip_en         = (sys_type == 2'b00);
 
 	assign evenframe = is_even_frame;
-
-	always @* begin
-		case (sys_type)
-			2'b00, 2'b11: begin
-				vblank_start_sl = 9'd241;
-				vblank_end_sl   = 9'd260;
-				vsync_start_sl  = 9'd244;
-				skip_en         = (sys_type == 2'b00);
-			end
-			2'b01: begin
-				vblank_start_sl = 9'd241;
-				vblank_end_sl   = 9'd310;
-				vsync_start_sl  = 9'd269;
-				skip_en         = 1'b0;
-			end
-			default: begin
-				vblank_start_sl = 9'd291;
-				vblank_end_sl   = 9'd310;
-				vsync_start_sl  = 9'd269;
-				skip_en         = 1'b0;
-			end
-		endcase
-	end
 
 	wire at_last_cycle_group = (cycle[8:3] == 6'd42);
 	wire skip_pixel          = skip_next && skip_en;
@@ -147,9 +124,6 @@ module tb_video_sync (
 	reg        pix_ce;
 	reg        hsync_reg, vsync_reg, hblank_reg, vblank_reg;
 	reg  [1:0] hsync_shift, vsync_shift, hblank_shift, vblank_shift;
-	reg  [8:0] vblank_start_sl, vsync_start_sl;
-	reg  [8:0] vblank_start, vblank_end;
-	reg        hblank_period;
 
 	assign ce_pix = pix_ce;
 	assign HSync  = hsync_shift[1];
@@ -166,41 +140,15 @@ module tb_video_sync (
 	wire [8:0] vc = count_v;
 	wire hsync_period = (hc >= 9'd278 && hc <= 9'd302);
 
-	always @* begin
-		case (sys_type)
-			2'b00, 2'b11: begin
-				vblank_start_sl = 9'd241;
-				vsync_start_sl  = 9'd244;
-			end
-			default: begin
-				vblank_start_sl = 9'd241;
-				vsync_start_sl  = 9'd269;
-			end
-		endcase
-
-		case (hide_overscan)
-			2'b00: begin
-				hblank_period = (hc >= 9'd257 || hc <= 9'd0);
-				vblank_start  = vblank_start_sl - 9'd10;
-				vblank_end    = 9'd7;
-			end
-			2'b01: begin
-				hblank_period = (hc >= 9'd257 || hc <= 9'd0);
-				vblank_start  = vblank_start_sl - 9'd2;
-				vblank_end    = 9'd511;
-			end
-			2'b10: begin
-				hblank_period = (hc >= 9'd270 && hc <= 9'd327);
-				vblank_start  = vblank_start_sl - 9'd2;
-				vblank_end    = 9'd511;
-			end
-			default: begin
-				hblank_period = (hc >= 9'd270 && hc <= 9'd326);
-				vblank_start  = vblank_start_sl;
-				vblank_end    = 9'd511;
-			end
-		endcase
-	end
+	wire [8:0] vblank_start_sl = 9'd241;
+	wire [8:0] vsync_start_sl  = (sys_type == 2'b00 || sys_type == 2'b11) ? 9'd244 : 9'd269;
+	wire       hblank_period   = (hide_overscan == 2'b00 || hide_overscan == 2'b01) ? (hc >= 9'd257 || hc <= 9'd0) :
+	                             (hide_overscan == 2'b10)                           ? (hc >= 9'd270 && hc <= 9'd327) :
+	                                                                                  (hc >= 9'd270 && hc <= 9'd326);
+	wire [8:0] vblank_start    = (hide_overscan == 2'b00) ? (vblank_start_sl - 9'd10) :
+	                             (hide_overscan == 2'b11) ? vblank_start_sl :
+	                                                        (vblank_start_sl - 9'd2);
+	wire [8:0] vblank_end      = (hide_overscan == 2'b00) ? 9'd7 : 9'd511;
 
 	always @(posedge clk) begin
 		if (reset) begin
@@ -266,6 +214,8 @@ module tb_rewind_crt_sync;
 	wire      ddram_ena;
 	always @(posedge clk) ddram_done <= ddram_ena;
 
+	reg [1:0] last_sys_type   = 2'b00;
+
 	// Instantiate the REAL rtl/rewind_shadow.sv
 	rewind_shadow u_shadow (
 		.clk            (clk),
@@ -323,7 +273,6 @@ module tb_rewind_crt_sync;
 	reg        odd_or_even    = 1'b1;
 	reg        freeze_clocks  = 1'b0;
 	reg  [4:0] faux_pixel_cnt = 5'd0;
-	reg  [1:0] last_sys_type  = 2'b00;
 
 	reg        corepause_active = 1'b0;
 	reg        skip_pause_ce    = 1'b0;
@@ -704,6 +653,14 @@ module tb_rewind_crt_sync;
 			if (ref_cpu_ce) ref_cpu_ticks <= ref_cpu_ticks + 1;
 
 			if (check_sync_lock) begin
+				if (^dut_scanline === 1'bx || ^dut_cycle === 1'bx ||
+				    ^ref_scanline === 1'bx || ^ref_cycle === 1'bx ||
+				    dut_HSync === 1'bx || dut_VSync === 1'bx ||
+				    dut_HBlank === 1'bx || dut_VBlank === 1'bx) begin
+					$display("FAIL [clk %0d]: X detected in video timing! sl=%b/%b cyc=%b/%b HS=%b VS=%b HB=%b VB=%b",
+						clk_num, dut_scanline, ref_scanline, dut_cycle, ref_cycle, dut_HSync, dut_VSync, dut_HBlank, dut_VBlank);
+					$fatal(1);
+				end
 				if (dut_ce_pix   !== ref_ce_pix   ||
 				    dut_HSync    !== ref_HSync    ||
 				    dut_VSync    !== ref_VSync    ||
