@@ -38,6 +38,9 @@ jobs:
           iverilog -g2012 -o tb_rewind_crt_sync.vvp rtl/rewind_shadow.sv sim/tb_rewind_crt_sync.sv
           vvp tb_rewind_crt_sync.vvp
           rm -f tb_rewind_crt_sync.vvp
+          iverilog -g2012 -o tb_rewind_hud.vvp rtl/rewind_hud.sv sim/tb_rewind_hud.sv
+          vvp tb_rewind_hud.vvp
+          rm -f tb_rewind_hud.vvp
 
       - name: Compile NES.qpf with Quartus Prime Lite 17.0.2
         run: |
