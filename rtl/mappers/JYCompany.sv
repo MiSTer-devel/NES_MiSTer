@@ -362,13 +362,26 @@ assign prg_allow = (prg_ain >= 16'h6000) && (prg_ram ? ram_support : !prg_write)
 
 reg [1:0] chr_latch;
 // latch is set to 0 when the PPU reads from $0FD8-$0FDF/$1FD8-$1FDF and to 1 when the PPU reads from $0FE8-$0FEF/$1FE8-$1FEF.
+// It switches as the read ends, so the trigger byte comes from the old bank.
+reg        rd_last;
+reg [13:0] rd_addr;
+always @(posedge clk)
+if (SaveStateBus_load) begin
+	rd_last <= 0;
+end else if (~paused) begin
+	rd_last <= chr_read;
+	if (chr_read)
+		rd_addr <= chr_ain_o;
+end
+wire rd_end = rd_last & ~chr_read;
+
 always @(posedge clk)
 if (~enable) begin
 	chr_latch <= 2'b00;
 end else if (SaveStateBus_load) begin
 	chr_latch <= SS_MAP6[11:10];
-end else if (~paused && chr_read) begin
-	chr_latch[chr_ain_o[12]] <= outer_bank[7] && (((chr_ain_o & 14'h2ff8) == 14'h0fd8) ? 1'd0 : ((chr_ain_o & 14'h2ff8) == 14'h0fe8) ? 1'd1 : chr_latch[chr_ain_o[12]]);
+end else if (~paused && rd_end) begin
+	chr_latch[rd_addr[12]] <= outer_bank[7] && (((rd_addr & 14'h2ff8) == 14'h0fd8) ? 1'd0 : ((rd_addr & 14'h2ff8) == 14'h0fe8) ? 1'd1 : chr_latch[rd_addr[12]]);
 end
 wire [2:0] chr_reg;
 always @* begin

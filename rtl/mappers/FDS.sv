@@ -562,6 +562,8 @@ endmodule
 
 module fds_mixed (
 	input         clk,
+	input         pal_master,  // clk is the 26.6 MHz PAL/Dendy master
+	input         paused,      // master clock stopped
 	input         ce,    // Negedge M2 (aka CPU ce)
 	input         enable,
 	input         wren,
@@ -604,17 +606,33 @@ wire [11:0] audio_exp;
 reg [2:0] div_fds;
 reg fds_filter_ce;
 
+// The filter coefficients assume 7.16 MHz (21.477 MHz / 3). At 26.6 MHz a phase
+// accumulator gives the same average rate: 17637 / 65536 * 26.601712 MHz.
+reg  [15:0] fds_acc;
+wire [16:0] fds_acc_next = fds_acc + 16'd17637;
+
 always @(posedge clk) begin
 	fds_filter_ce <= 0;
 	div_fds <= div_fds + 1'd1;
 	if (div_fds == 2) begin
 		div_fds <= 0;
-		fds_filter_ce <= 1;
+		fds_filter_ce <= ~pal_master;
+	end
+
+	fds_acc <= fds_acc_next[15:0];
+	if (pal_master)
+		fds_filter_ce <= fds_acc_next[16];
+
+	if (paused) begin
+		div_fds       <= div_fds;
+		fds_acc       <= fds_acc;
+		fds_filter_ce <= 0;
 	end
 
 	if (~enable) begin
 		div_fds <= 0;
 		fds_filter_ce <= 0;
+		fds_acc <= 0;
 	end
 end
 

@@ -37,6 +37,8 @@ module sdram
 
 	// cpu/chipset interface
 	input             init,			// init signal after FPGA config to initialize RAM
+	input             hold,			// issue only NOPs and start no access (clocks being switched)
+	output            ready,			// initialised and serving requests
 	input             clk,			// sdram is accessed at up to 128MHz
 
 	input      [24:0] ch0_addr,
@@ -107,7 +109,7 @@ always @(posedge clk) begin
 	old_rd <= old_rd & rd;
 	old_wr <= old_wr & wr;
 
-	if(state == STATE_IDLE && mode == MODE_NORMAL) begin
+	if(state == STATE_IDLE && mode == MODE_NORMAL && !hold) begin
 		ram_req <= 0;
 		we <= 0;
 		ch0_busy <= 0;
@@ -173,6 +175,7 @@ localparam MODE_PRE    = 2'b11;
 // initialization 
 reg [1:0] mode;
 reg [4:0] reset=5'h1f;
+assign ready = (mode == MODE_NORMAL) && !reset;
 always @(posedge clk) begin
 	reg init_old=0;
 	init_old <= init;
@@ -220,6 +223,7 @@ always @(posedge clk) begin
 
 		                          default: {SDRAM_nRAS, SDRAM_nCAS, SDRAM_nWE} <= CMD_NOP;
 	endcase
+	if(hold) {SDRAM_nRAS, SDRAM_nCAS, SDRAM_nWE} <= CMD_NOP;
 
 	casex({ram_req,mode,state})
 		{1'b1,  MODE_NORMAL, STATE_START}: SDRAM_A <= a[13:1];

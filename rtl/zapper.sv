@@ -3,6 +3,7 @@
 
 module zapper (
 	input        clk,
+	input        pal_master,  // clk is the 26.6 MHz PAL/Dendy master
 	input        reset,
 	input [24:0] ps2_mouse,
 	input [15:0] analog,
@@ -35,7 +36,10 @@ wire signed [9:0] y_diff = pos_y - mouse_y;
 
 reg [8:0] light_cnt; // timer for 10-25 scanlines worth of "light" activity.
 reg signed [9:0] pos_x, pos_y;
-wire trigger_state = (trigger_cnt > 'd2_100_000);
+// Trigger timing in master clocks: 2,100,000 + 830,000 at 21.477 MHz, scaled for 26.6 MHz.
+wire [31:0] trigger_release = pal_master ? 32'd2_601_052 : 32'd2_100_000;
+wire [31:0] trigger_pull    = pal_master ? 32'd1_028_035 : 32'd830_000;
+wire trigger_state = (trigger_cnt > trigger_release);
 reg old_msg;
 reg [8:0] old_scanline;
 reg pressed;
@@ -46,7 +50,9 @@ wire hit_x = ((pos_x >= cycle - 1'b1 && pos_x <= cycle + 1'b1) && scanline == po
 wire hit_y = ((pos_y >= scanline - 1'b1 && pos_y <= scanline + 1'b1) && cycle == pos_x);
 
 wire is_offscreen = ((pos_x >= 254 || pos_x <= 1) || (pos_y >= 224 || pos_y <= 8));
-wire light_square = ((pos_x >= cycle - 3'd4 && pos_x <= cycle + 3'd4) && (pos_y >= scanline - 3'd4 && pos_y <= scanline + 3'd4));
+// color is the pixel at the PPU's DAC: three dots behind the counter, as the video output sees it.
+wire [8:0] color_x = cycle - 9'd3;
+wire light_square = ((pos_x >= color_x - 3'd4 && pos_x <= color_x + 3'd4) && (pos_y >= scanline - 3'd4 && pos_y <= scanline + 3'd4));
 
 // Jump through a few hoops to deal with signed math
 wire signed [7:0] joy_x = analog[7:0];
@@ -90,7 +96,7 @@ always @(posedge clk) begin
 
 		// Check for the mapped trigger button regardless of mode
 		if (trigger_cnt == 0 && trigger_btn && ~pressed) begin
-			trigger_cnt <= 'd830000 + 'd2_100_000;
+			trigger_cnt <= trigger_pull + trigger_release;
 			pressed <= 1'b1;
 		end
 

@@ -135,15 +135,28 @@ end
 // PPU reads $0FE8: latch 0 is set to $FE for subsequent reads
 // PPU reads $1FD8 through $1FDF: latch 1 is set to $FD for subsequent reads
 // PPU reads $1FE8 through $1FEF: latch 1 is set to $FE for subsequent reads
+// The latch switches as the read ends, so the trigger byte comes from the old bank.
+reg        rd_last;
+reg [13:0] rd_addr;
+always @(posedge clk)
+if (SaveStateBus_load) begin
+	rd_last <= 0;
+end else if (~paused) begin
+	rd_last <= chr_read;
+	if (chr_read)
+		rd_addr <= chr_ain_o;
+end
+wire rd_end = rd_last & ~chr_read;
+
 always @(posedge clk)
 if (~enable) begin
 	{latch_0, latch_1} <= 0;
 end else if (SaveStateBus_load) begin
 	latch_0 <= SS_MAP1[   25];
 	latch_1 <= SS_MAP1[   26];
-end else if (~paused && chr_read) begin
-	latch_0 <= (chr_ain_o & 14'h3fff) == 14'h0fd8 ? 1'd0 : (chr_ain_o & 14'h3fff) == 14'h0fe8 ? 1'd1 : latch_0;
-	latch_1 <= (chr_ain_o & 14'h3ff8) == 14'h1fd8 ? 1'd0 : (chr_ain_o & 14'h3ff8) == 14'h1fe8 ? 1'd1 : latch_1;
+end else if (~paused && rd_end) begin
+	latch_0 <= (rd_addr & 14'h3fff) == 14'h0fd8 ? 1'd0 : (rd_addr & 14'h3fff) == 14'h0fe8 ? 1'd1 : latch_0;
+	latch_1 <= (rd_addr & 14'h3ff8) == 14'h1fd8 ? 1'd0 : (rd_addr & 14'h3ff8) == 14'h1fe8 ? 1'd1 : latch_1;
 end
 
 assign SS_MAP1_BACK[ 3: 0] = prg_bank;
@@ -332,13 +345,26 @@ end
 // PPU reads $0FE8 through $0FEF: latch 0 is set to $FE for subsequent reads
 // PPU reads $1FD8 through $1FDF: latch 1 is set to $FD for subsequent reads
 // PPU reads $1FE8 through $1FEF: latch 1 is set to $FE for subsequent reads
+// The latch switches as the read ends, so the trigger byte comes from the old bank.
+reg        rd_last;
+reg [13:0] rd_addr;
+always @(posedge clk)
+if (SaveStateBus_load) begin
+	rd_last <= 0;
+end else if (~paused) begin
+	rd_last <= chr_read;
+	if (chr_read)
+		rd_addr <= chr_ain_o;
+end
+wire rd_end = rd_last & ~chr_read;
+
 always @(posedge clk)
 if (SaveStateBus_load) begin
 	latch_0 <= SS_MAP1[   25];
 	latch_1 <= SS_MAP1[   26];
-end else if (~paused & chr_read) begin
-	latch_0 <= (chr_ain_o & 14'h3ff8) == 14'h0fd8 ? 1'd0 : (chr_ain_o & 14'h3ff8) == 14'h0fe8 ? 1'd1 : latch_0;
-	latch_1 <= (chr_ain_o & 14'h3ff8) == 14'h1fd8 ? 1'd0 : (chr_ain_o & 14'h3ff8) == 14'h1fe8 ? 1'd1 : latch_1;
+end else if (~paused & rd_end) begin
+	latch_0 <= (rd_addr & 14'h3ff8) == 14'h0fd8 ? 1'd0 : (rd_addr & 14'h3ff8) == 14'h0fe8 ? 1'd1 : latch_0;
+	latch_1 <= (rd_addr & 14'h3ff8) == 14'h1fd8 ? 1'd0 : (rd_addr & 14'h3ff8) == 14'h1fe8 ? 1'd1 : latch_1;
 end
 
 assign SS_MAP1_BACK[ 3: 0] = prg_bank;

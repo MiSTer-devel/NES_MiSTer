@@ -16,7 +16,13 @@ module VramAddressGen (
 	input [2:0] ain,     // input address from CPU
 	input [7:0] din,     // data input
 	input read,          // read
-	input write,         // write
+	input mclk_ce,
+	input wr_strobe,     // $2005/$2006 latches open
+	input x_open,        // the fine X latch is open
+	input nt_open,       // the $2000 nametable latch is open
+	input toggle_w,      // a $2005/$2006 write ended
+	input copy_w,        // a $2006 write ended long enough ago to copy t to v
+	input incr_w,        // a $2000 write ended
 	input is_pre_render, // Is this the pre-render scanline
 	input trigger_2007,
 	input [8:0] cycle,
@@ -44,21 +50,30 @@ reg [14:0] vram_t;
 reg [2:0] vram_x;
 // Latch
 reg ppu_address_latch;
-reg [1:0] write_shift;
+// The second $2006 write copies t to v at the first dot strobe once the copy is due.
+reg copy_second, copy_pend;
+wire copy_due = copy_pend | (copy_w & copy_second);
+// $2000's nametable bits reach t a master after their latch takes D, so a dot-257 copy can take
+// the stale byte only at leads 2 and 3.
+reg       nt_load = 0;
+reg [1:0] nt_d = 0;
+// The dot-257 copy follows the dot-255 rendering decision of the vertical increment.
+reg copy_h_ok;
 
 assign SS_vram_BACK[    0] = ppu_incr;
 assign SS_vram_BACK[15: 1] = vram_v;
 assign SS_vram_BACK[30:16] = vram_t;
 assign SS_vram_BACK[33:31] = vram_x;
 assign SS_vram_BACK[   34] = ppu_address_latch;
-assign SS_vram_BACK[52:51] = write_shift;
-assign SS_vram_BACK[63:55] = 9'b0; // free to be used
+assign SS_vram_BACK[52:51] = {copy_second, copy_pend};
+assign SS_vram_BACK[   55] = copy_h_ok;
+assign SS_vram_BACK[63:56] = 8'b0; // free to be used
 
-wire write_2006b = write_shift[1];
+wire write_2006b = copy_due;
 
 wire inc_horizontal = (cycle[2:0] == 7 && ((cycle <= 255) || (cycle >= 320 && cycle <= 335)) && is_rendering);
 wire inc_vertical = (cycle == 255) && is_rendering;
-wire copy_hscroll = ((cycle == 257) && is_rendering) || write_2006b;
+wire copy_hscroll = ((cycle == 257) && copy_h_ok) || write_2006b;
 wire copy_vscroll = ((cycle >= 279 && cycle <= 303) && is_pre_render && is_rendering) || write_2006b;
 
 wire  [14:0] vram_t_mask;
@@ -73,8 +88,11 @@ always @(posedge clk) begin
 		vram_t           <= SS_vram[30:16]; //0;
 		vram_x           <= SS_vram[33:31]; //0;
 		ppu_address_latch <= SS_vram[   34]; //0;
-		write_shift       <= SS_vram[52:51]; //0;
+		{copy_second, copy_pend} <= SS_vram[52:51];
+		copy_h_ok        <= SS_vram[   55];
 	end else if (ce) begin
+		if (cycle == 255)
+			copy_h_ok <= is_rendering;
 
 		// Horizontal copy at cycle 256 and rendering OR if delayed 2006 write
 		if (copy_hscroll)
@@ -125,39 +143,47 @@ always @(posedge clk) begin
 		if (~is_rendering && trigger_2007 && !clear)
 			vram_v <= vram_v + (ppu_incr ? 15'd32 : 15'd1);
 
-		if (write && ain == 0) begin
-			vram_t[10] <= din[0];
-			vram_t[11] <= din[1];
-			ppu_incr <= din[2];
-		end else if (write && ain == 5) begin
-			if (!ppu_address_latch) begin
-				vram_t[4:0] <= din[7:3];
-				vram_x <= din[2:0];
-			end else begin
-				vram_t[9:5] <= din[7:3];
-				vram_t[14:12] <= din[2:0];
-			end
-			ppu_address_latch <= !ppu_address_latch;
-		end else if (write && ain == 6) begin
-			ppu_address_latch <= !ppu_address_latch;
-			if (!ppu_address_latch) begin
-				vram_t[13:8] <= din[5:0];
-				vram_t[14] <= 0;
-			end else begin
-				vram_t[7:0] <= din;
-			end
-		end else if (read && ain == 2) begin
+		if (read && ain == 2) begin
 			ppu_address_latch <= 0; //Reset PPU address latch
 		end
-
-		// Writes to vram address appear to be delayed by 2 cycles
-		write_shift <= {write_shift[0], (write && ain == 6) && ppu_address_latch};
 
 		if (clear) begin
 			vram_t <= 0;
 			vram_x <= 0;
 			ppu_address_latch <= 0;
 		end
+	end
+
+	// t and fine X follow D while the write strobe is open; w flips when the write ends.
+	if (!reset && mclk_ce && !clear) begin
+		nt_load <= nt_open && ain == 0;
+		nt_d    <= din[1:0];
+		if (nt_load)
+			vram_t[11:10] <= nt_d;
+		if (wr_strobe && ain == 5) begin
+			if (!ppu_address_latch) begin
+				vram_t[4:0] <= din[7:3];
+				if (x_open)
+					vram_x <= din[2:0];
+			end else begin
+				vram_t[9:5] <= din[7:3];
+				vram_t[14:12] <= din[2:0];
+			end
+		end else if (wr_strobe && ain == 6) begin
+			if (!ppu_address_latch) begin
+				vram_t[13:8] <= din[5:0];
+				vram_t[14] <= 0;
+			end else begin
+				vram_t[7:0] <= din;
+			end
+		end
+		if (toggle_w) begin
+			ppu_address_latch <= !ppu_address_latch;
+			copy_second <= ppu_address_latch;
+		end
+		copy_pend <= copy_due & ~ce;
+		if (incr_w)
+			ppu_incr <= din[2];
 	end
 end
 
@@ -171,6 +197,7 @@ endmodule
 module ClockGen #(parameter USE_SAVESTATE = 0) (
 	input clk,
 	input ce,
+	input skip_late,     // master before the dot strobe; 0 keeps the cycle-338 decision
 	input reset,
 	input [1:0] sys_type,
 	input is_rendering,
@@ -183,7 +210,6 @@ module ClockGen #(parameter USE_SAVESTATE = 0) (
 	output entering_vblank,
 	output reg is_pre_render,
 	output short_frame,
-	output is_vbe_sl,
 	output evenframe,
 	output reg hsync,
 	output reg vsync,
@@ -250,8 +276,6 @@ assign end_of_line = at_last_cycle_group && (cycle[3:0] == (skip_pixel ? 3 : 4))
 // All vblank clocked registers should have changed and be readable by cycle 1 of 241/261
 assign entering_vblank = (cycle == 0) && scanline == vblank_start_sl;
 assign exiting_vblank = (cycle == 0) && is_pre_render;
-
-assign is_vbe_sl = (scanline == vblank_end_sl);
 
 // New value for is_in_vblank flag
 wire new_is_in_vblank = entering_vblank ? 1'b1 : exiting_vblank ? 1'b0 : is_in_vblank;
@@ -344,6 +368,12 @@ end else if (ce) begin
 		vblank <= 1;
 	if (is_pre_render && hblank_period)
 		vblank <= 0;
+end else if (skip_late && cycle == 9'd339) begin
+	// The skip latch closes as dot 339 ends, but its decode sits a few gates behind the other
+	// rendering decodes, so an enable change in the dot's last master misses it, and rendering
+	// turning off arrives two masters later still. The cycle-338 value gives short_frame its early
+	// warning.
+	skip_next <= is_pre_render && ~is_even_frame && is_rendering && skip_en;
 end
 
 always @(posedge clk) if (reset) begin
@@ -493,10 +523,20 @@ module OAMEval(
 	input oam_addr_write,      // Load oam with specified value, when writing to NES $2003.
 	input oam_data_write,      // Load oam_ptr with specified value, when writing to NES $2004.
 	input [7:0] oam_din,       // New value for oam or oam_ptr
+	input [7:0] oam_din_next,  // oam_din as it will be next clock
+	input oam_refill,          // The last $2004 write's dot ends with a new write's byte on D
+	input [7:0] refill_din,
 	output reg overflow,   // Set to true if we had more than 8 objects on a scan line. Reset when exiting vblank.
 	output reg sprite0,        // True if sprite#0 is included on the scan line currently being painted.
-	input is_vbe,              // Last line before pre-render
 	input PAL,
+	input mclk_ce,
+	input oam_open,            // pclk1, the half of the dot when one OAM row is open
+	input rendering_row,       // Rendering enable as the row select sees it
+	input rendering_fetch,     // Rendering enable as the sprite fetch's OAM2 read sees it
+	input oam_corrupt,         // Copy OAM rows when the row select changes mid-access
+	input oam_addr_bus,        // $2003 latch holds a byte OAMADDR has not loaded yet
+	input [4:0] oam_bus_row,   // that byte's row
+	input [2:0] oam_bus_col,   // and column
 	output in_range,
 	output masked_sprites,     // If the game is trying to mask extra sprites
 	input is_pre_render,
@@ -535,7 +575,6 @@ enum {
 } oam_state = STATE_IDLE;
 
 reg [7:0] oam_temp[64];    // OAM Temporary buffer, normally 32 bytes, 64 for extra sprites
-reg [7:0] oam[256];        // OAM RAM, 256 bytes
 reg [7:0] oam_addr;        // OAM Address Register 2003
 reg [2:0] oam_secondary_row;   // Pointer to oam_temp;
 reg [7:0] oam_data;        // OAM Data Register 2004
@@ -546,28 +585,171 @@ reg [5:0] oam_addr_ex;     // OAM pointer for use with extra sprites
 reg [3:0] oam_secondary_row_ex;
 reg [2:0] spr_counter;     // Count sprites
 
-reg old_rendering;
-reg old_using_secondary;
-
 wire visible = (scanline < 240);
 wire rendering = (is_pre_render || visible) && rendering_enabled;
 wire evaluating = visible && rendering_enabled;
 wire secondary_write = cycle[0];
 
-wire [7:0] oam_read_addr = oam_addr_write ? oam_din : oam_addr;
+// 2C07: lines 265-310 step OAMADDR at every even dot (2-340) to refresh OAM. The step loads an
+// incremented copy taken while no $2003 write is under way, so a $2003 write never sticks here.
+// A $2004 write lands after the step and its own increment waits a dot, merging with a step.
+wire       refresh_line = PAL && scanline >= 9'd265 && scanline <= 9'd310;
+wire       refresh_step = refresh_line && cycle[0];
+
+wire [7:0] oam_read_addr = (oam_addr_write && ~refresh_step) ? oam_din : oam_addr;
 wire is_attr_byte = oam_read_addr[1:0] == 2'b10;
 
-// Note the following corruption evaluation is NOT suitable for use generally because of it's combinational nature
-wire using_secondary = rendering && ((~cycle[0] && cycle <= 8'd255) || cycle > 8'd255) ? 1'b1 : 1'b0;
-wire [4:0] oam_row_cur = using_secondary ? oam_secondary_addr : (oam_addr_write ? oam_din[7:3] : oam_addr[7:3]);
-wire [4:0] oam_row_last = old_using_secondary ? oam_secondary_addr : oam_addr[7:3];
+reg        w3_dot, refresh_inc;
+reg  [7:0] refill_addr;
+reg  [7:0] refresh_hold;
+wire [7:0] refresh_addr = w3_dot ? refresh_hold : oam_addr + 8'd1;
+wire [7:0] oam_wr_addr  = refresh_step ? refresh_addr : oam_read_addr;
 
-// 2003 writes will cause a ram row corruption ONLY when the write occurs during the wrong *half*
-// of a PPU cycle. During certain cpu/ppu alignments, including the "good" alignment, this won't
-// occur at all. It seems to cause problems sometimes so I'll leave it here as reference but
-// it seems best to keep it disabled until actual unaligned PPU can be implemented.
+// OAM row select, every master clock, with cycle equal to the 2C02 dot. Odd dots 1-255 of a
+// rendered visible line use the OAMADDR row; other rendered dots, the whole pre-render line
+// included, use the secondary row. The visible-dot term is taken in pclk0, so rendering turned
+// on mid-access always lands on the secondary row.
+wire       line_on     = is_pre_render || visible;
+wire       row_render  = rendering_row && line_on;
+wire [4:0] oamaddr_row = oam_addr_bus ? oam_bus_row : oam_addr[7:3];
+wire [2:0] oamaddr_col = oam_addr_bus ? oam_bus_col : oam_addr[2:0];
+reg        parity_on;
+wire       addr_sel    = ~(row_render && (~parity_on || ~cycle[0]));
+wire [4:0] row_sel     = addr_sel ? oamaddr_row : oam_secondary_addr;
 
-wire corrupting_write = 0;// (oam_addr_write & ~using_secondary);
+// A row change while a row is open copies the old row (8 OAM bytes and its secondary byte)
+// into the new one; a change in the master the row opens is not a copy. Rendering also starts
+// at pre-render dot 0 and stops at 240:0 just as the row opens, and the row the old select had
+// open is copied over the new one.
+reg  [4:0] row_open;
+reg        was_open;
+wire       row_moved   = oam_open && was_open && row_sel != row_open;
+wire       auto_start  = oam_open && ~was_open && cycle == 9'd0 && is_pre_render && rendering_row;
+wire       auto_stop   = oam_open && ~was_open && cycle == 9'd0 && scanline == 9'd240 && rendering_row;
+
+wire       row_copy    = oam_corrupt && (row_moved || auto_start || auto_stop);
+wire [4:0] copy_src    = row_moved ? row_open : auto_start ? oamaddr_row : oam_secondary_addr;
+
+// An OAMADDR move also moves the column. The new column's bit lines meet the data lines, still
+// carrying the old column's byte, so its bits copy only where the source bytes in the two columns
+// agree; elsewhere the swings cancel and the target keeps its bit. An attribute column has no
+// bits 2-4, so those data lines stay precharged and the new column copies them unopposed.
+reg  [2:0] col_open;
+reg        sel_open;
+wire       col_moved   = row_moved && addr_sel && sel_open && oamaddr_col != col_open;
+
+always @(posedge clk) if (mclk_ce) begin
+	was_open <= oam_open;
+	row_open <= row_sel;
+	col_open <= oamaddr_col;
+	sel_open <= addr_sel;
+	if (~oam_open)
+		parity_on <= rendering_row && visible && cycle < 9'd256;
+end
+
+// OAM: 32 rows of 8 bytes in three copies of one block RAM, one per pair of read ports. Each port
+// reads every clock, so a dot's reads are taken the clock before its strobe and a row copy's source
+// and target the clock the copy happens. The copy is written a clock later and forwarded meanwhile;
+// a byte write waits for the first clock after its strobe that no copy uses.
+wire [4:0] rd1_row = oam_addr[7:3];
+wire [4:0] rd2_row = refresh_step ? refresh_addr[7:3] : oam_din_next[7:3];
+wire [4:0] rd3_row = Savestate_OAMRdEn ? Savestate_OAMAddr[7:3] : oam_addr_ex[5:1];
+wire [63:0] q1a, q1b, q2a, q2b, q3b;
+
+reg        cp_wr = 0;
+reg  [4:0] cp_row, src_rd, tgt_rd;
+reg  [2:0] cp_col, cp_col_open;
+reg        cp_masked;
+reg        pw_cp = 0;
+reg  [4:0] pw_row;
+reg [63:0] pw_data;
+wire [63:0] src_row = (pw_cp && pw_row == src_rd) ? pw_data : q1b;
+wire [63:0] tgt_row = (pw_cp && pw_row == tgt_rd) ? pw_data : q2b;
+wire  [7:0] agree   = ~(src_row[{cp_col, 3'd0} +: 8] ^ src_row[{cp_col_open, 3'd0} +: 8])
+                      | {3'b000, {3{cp_col_open[1:0] == 2'b10}}, 2'b00};
+reg  [63:0] cp_data;
+always @* begin
+	cp_data = src_row;
+	if (cp_masked)
+		cp_data[{cp_col, 3'd0} +: 8] = (src_row[{cp_col, 3'd0} +: 8] & agree) | (tgt_row[{cp_col, 3'd0} +: 8] & ~agree);
+end
+
+wire       ref_set = ~reset && ce && oam_refill && ~rendering;
+wire       cpu_set = ~reset && ce && oam_data_write && ~rendering;
+reg        ref_pend = 0, cpu_pend = 0;
+reg  [7:0] ref_addr, ref_byte, cpu_addr, cpu_byte;
+wire       wr_ss   = Savestate_OAMWrEn;
+wire       wr_cp   = cp_wr && ~wr_ss;
+wire       wr_ref  = ref_pend && ~wr_ss && ~cp_wr;
+wire       wr_any  = wr_ss || cp_wr || ref_pend || cpu_pend;
+wire [7:0] wr_addr = wr_ss ? Savestate_OAMAddr : wr_ref ? ref_addr : cpu_addr;
+wire [7:0] wr_byte = wr_ss ? Savestate_OAMWriteData : wr_ref ? ref_byte : cpu_byte;
+wire [4:0] wr_row  = wr_cp ? cp_row : wr_addr[7:3];
+wire [63:0] wr_data = wr_cp ? cp_data : {8{wr_byte}};
+wire [7:0] wr_be   = wr_cp ? 8'hFF : 8'd1 << wr_addr[2:0];
+wire [4:0] a1_row  = wr_any ? wr_row : rd1_row;
+wire [4:0] a2_row  = wr_any ? wr_row : rd2_row;
+
+reg  [4:0] rd1_last, rd2_last, rd3_last;
+reg        ss_rd;
+reg  [2:0] ss_col;
+always @(posedge clk) begin
+	cp_wr       <= mclk_ce && row_copy && ~reset;
+	cp_row      <= row_sel;
+	cp_col      <= oamaddr_col;
+	cp_col_open <= col_open;
+	cp_masked   <= col_moved;
+	src_rd      <= copy_src;
+	tgt_rd      <= row_sel;
+	pw_cp       <= wr_cp;
+	pw_row      <= cp_row;
+	pw_data     <= cp_data;
+	rd1_last    <= a1_row;
+	rd2_last    <= a2_row;
+	rd3_last    <= rd3_row;
+
+	if (wr_ref)
+		ref_pend <= 0;
+	else if (cpu_pend && ~wr_ss && ~cp_wr && ~ref_pend)
+		cpu_pend <= 0;
+	if (ref_set) begin
+		ref_pend <= 1;
+		ref_addr <= refill_addr;
+		ref_byte <= (refill_addr[1:0] == 2'b10) ? (refill_din & 8'hE3) : refill_din;
+	end
+	if (cpu_set) begin
+		cpu_pend <= 1;
+		cpu_addr <= oam_wr_addr;
+		cpu_byte <= (oam_wr_addr[1:0] == 2'b10) ? (oam_din & 8'hE3) : oam_din; // attr has no bits 2-4
+	end
+
+	ss_rd  <= Savestate_OAMRdEn;
+	ss_col <= Savestate_OAMAddr[2:0];
+	if (ss_rd)
+		Savestate_OAMReadData <= q3b[{ss_col, 3'd0} +: 8];
+end
+
+dpram #(.widthad_a(5), .width_a(64)) oam_ram1 (
+	.clock_a(clk), .address_a(a1_row), .data_a(wr_data), .wren_a(wr_any), .byteena_a(wr_be), .q_a(q1a),
+	.clock_b(clk), .address_b(copy_src), .q_b(q1b)
+);
+dpram #(.widthad_a(5), .width_a(64)) oam_ram2 (
+	.clock_a(clk), .address_a(a2_row), .data_a(wr_data), .wren_a(wr_any), .byteena_a(wr_be), .q_a(q2a),
+	.clock_b(clk), .address_b(row_sel), .q_b(q2b)
+);
+dpram #(.widthad_a(5), .width_a(64)) oam_ram3 (
+	.clock_a(clk), .address_a(wr_row), .data_a(wr_data), .wren_a(wr_any), .byteena_a(wr_be), .q_a(),
+	.clock_b(clk), .address_b(rd3_row), .q_b(q3b)
+);
+
+// The rows as the dot strobe sees them, with a copy being written this clock already in place.
+wire [63:0] row1 = (wr_cp && cp_row == rd1_last) ? cp_data : q1a;
+wire [63:0] row2 = (wr_cp && cp_row == rd2_last) ? cp_data : q2a;
+wire [63:0] row3 = (wr_cp && cp_row == rd3_last) ? cp_data : q3b;
+wire  [7:0] oam_rd      = (oam_addr_write && ~refresh_step) ? row2[{oam_din[2:0], 3'd0} +: 8] : row1[{oam_addr[2:0], 3'd0} +: 8];
+wire  [7:0] oam_refresh = row2[{refresh_addr[2:0], 3'd0} +: 8];
+wire [31:0] oam_spr     = oam_addr[2] ? row1[63:32] : row1[31:0];
+wire [31:0] oam_spr_ex  = oam_addr_ex[0] ? row3[63:32] : row3[31:0];
 
 assign in_range = scanline[7:0] >= oam_dbus && scanline[7:0] < oam_dbus + (obj_size ? 16 : 8);
 
@@ -603,10 +785,8 @@ assign SS_OAMEVAL_BACK[58:56] = (oam_state == STATE_IDLE)  ? 3'd0 :
 	(oam_state == STATE_EVAL)  ? 3'd2 :
 	(oam_state == STATE_FETCH) ? 3'd3 :
 	3'd4;
-assign SS_OAMEVAL_BACK[59] = old_rendering;
-assign SS_OAMEVAL_BACK[60] = old_using_secondary;
 assign SS_OAMEVAL_BACK[37:31] = '0; // free to be used
-assign SS_OAMEVAL_BACK[63:61] = 3'b0; // free to be used
+assign SS_OAMEVAL_BACK[63:59] = 5'b0; // free to be used
 
 wire oam_wr_enabled = ~oam_secondary_ovr && ~is_pre_render;
 
@@ -616,8 +796,6 @@ reg [8:0] last_y, last_tile, last_attr; // unused?
 reg [1:0] eval_count;
 reg sec_ovr;
 
-if (Savestate_OAMRdEn) Savestate_OAMReadData  <= oam[Savestate_OAMAddr];
-if (Savestate_OAMWrEn) oam[Savestate_OAMAddr] <= Savestate_OAMWriteData;
 
 if (reset) begin
 	oam_temp <= '{64{8'hFF}};
@@ -644,8 +822,6 @@ if (reset) begin
 		3: oam_state <= STATE_FETCH;
 		4: oam_state <= STATE_REFRESH;
 	endcase
-	old_rendering <= SS_OAMEVAL[59];
-	old_using_secondary <= SS_OAMEVAL[60];
 end else if (ce) begin
 
 	// State machine. Remember these will be one ppu cycle early.
@@ -658,23 +834,6 @@ end else if (ce) begin
 	if (end_of_line)
 		oam_state <= STATE_CLEAR;
 
-
-	old_rendering <= rendering;
-	old_using_secondary <= using_secondary;
-
-	if (((~old_rendering && rendering) || corrupting_write) && ~PAL) begin
-		if ((old_using_secondary != using_secondary) || corrupting_write) begin
-			oam[{oam_row_cur, 3'b000}] <= oam[{oam_row_last, 3'b000}];
-			oam[{oam_row_cur, 3'b001}] <= oam[{oam_row_last, 3'b001}];
-			oam[{oam_row_cur, 3'b010}] <= oam[{oam_row_last, 3'b010}];
-			oam[{oam_row_cur, 3'b011}] <= oam[{oam_row_last, 3'b011}];
-			oam[{oam_row_cur, 3'b100}] <= oam[{oam_row_last, 3'b100}];
-			oam[{oam_row_cur, 3'b101}] <= oam[{oam_row_last, 3'b101}];
-			oam[{oam_row_cur, 3'b110}] <= oam[{oam_row_last, 3'b110}];
-			oam[{oam_row_cur, 3'b111}] <= oam[{oam_row_last, 3'b111}];
-			oam_temp[oam_row_cur] <= oam_temp[oam_row_last];
-		end
-	end
 
 	// XXX this is outside the "evaluating" block because of timing issues
 	if (end_of_line) begin
@@ -705,30 +864,30 @@ end else if (ce) begin
 			// During init, we hunt for the 8th sprite in OAM, so we know where to start for extra sprites
 			if (~&spr_counter) begin
 				oam_addr_ex <= oam_addr_ex + 1'd1;
-				if (scanline[7:0] >= oam[{oam_addr_ex, 2'b00}] && scanline[7:0] < oam[{oam_addr_ex, 2'b00}] + (obj_size ? 16 : 8))
+				if (scanline[7:0] >= oam_spr_ex[7:0] && scanline[7:0] < oam_spr_ex[7:0] + (obj_size ? 16 : 8))
 					spr_counter <= spr_counter + 1'b1;
 			end
 		end else if (cycle < 256) begin             // Evaluation State
-			if (evaluating || (visible && PAL)) begin
+			if (evaluating) begin
 				// This phase has exactly enough cycles to evaluate all 64 sprites if 8 are on the current line,
 				// so extra sprite evaluation has to be done seperately.
 				if (&spr_counter && ~ex_ovr) begin
 					{ex_ovr, oam_addr_ex} <= oam_addr_ex + 7'd1;
-					if (scanline[7:0] >= oam[{oam_addr_ex, 2'b00}] &&
-						scanline[7:0] < oam[{oam_addr_ex, 2'b00}] + (obj_size ? 16 : 8)) begin
+					if (scanline[7:0] >= oam_spr_ex[7:0] &&
+						scanline[7:0] < oam_spr_ex[7:0] + (obj_size ? 16 : 8)) begin
 						if (oam_secondary_row_ex < 8) begin // Turbo style.
 							oam_secondary_row_ex <= oam_secondary_row_ex + 1'b1;
-							oam_temp[{oam_secondary_row_ex, 2'b00} + 6'd32] <= oam[{oam_addr_ex, 2'b00}];
-							oam_temp[{oam_secondary_row_ex, 2'b01} + 6'd32] <= oam[{oam_addr_ex, 2'b01}];
-							oam_temp[{oam_secondary_row_ex, 2'b10} + 6'd32] <= oam[{oam_addr_ex, 2'b10}];
-							oam_temp[{oam_secondary_row_ex, 2'b11} + 6'd32] <= oam[{oam_addr_ex, 2'b11}];
+							oam_temp[{oam_secondary_row_ex, 2'b00} + 6'd32] <= oam_spr_ex[7:0];
+							oam_temp[{oam_secondary_row_ex, 2'b01} + 6'd32] <= oam_spr_ex[15:8];
+							oam_temp[{oam_secondary_row_ex, 2'b10} + 6'd32] <= oam_spr_ex[23:16];
+							oam_temp[{oam_secondary_row_ex, 2'b11} + 6'd32] <= oam_spr_ex[31:24];
 						end
 					end
 				end
 
 				//On even cycles, data is read from (primary) OAM
 				if (!secondary_write) begin
-					oam_data <= is_pre_render ? oam_temp[oam_secondary_addr] : (oam[oam_read_addr] & (is_attr_byte ? 8'hE3 : 8'hFF));
+					oam_data <= is_pre_render ? oam_temp[oam_secondary_addr] : (oam_rd & (is_attr_byte ? 8'hE3 : 8'hFF));
 				end else begin
 					if (oam_wr_enabled && ~n_ovr) // The Attr byte of secondary OAM is NOT missing bits 4:2
 						oam_temp[oam_secondary_addr] <= oam_dbus;
@@ -771,14 +930,14 @@ end else if (ce) begin
 
 						// Some kludgy stuff for extra sprite evaluation
 						if (~oam_secondary_ovr) begin
-							last_y <= oam[{oam_addr[7:2], 2'b00}];
-							last_tile <= oam[{oam_addr[7:2], 2'b01}];
-							last_attr <= oam[{oam_addr[7:2], 2'b10}];
+							last_y <= oam_spr[7:0];
+							last_tile <= oam_spr[15:8];
+							last_attr <= oam_spr[23:16];
 							// Check for repeats to see if the game is trying to mask sprites
 							if (|oam_secondary_addr[4:2] &&
-								last_y == oam[{oam_addr[7:2], 2'b00}] &&
-								last_tile == oam[{oam_addr[7:2], 2'b01}] &&
-								last_attr == oam[{oam_addr[7:2], 2'b10}]) begin
+								last_y == oam_spr[7:0] &&
+								last_tile == oam_spr[15:8] &&
+								last_attr == oam_spr[23:16]) begin
 								repeat_count <= repeat_count + 3'd1;
 							end
 						end else begin
@@ -819,8 +978,12 @@ end else if (ce) begin
 			oam_data <= oam_temp[oam_secondary_addr];
 		end
 	end else begin
-		oam_data <= oam[oam_read_addr]; // Keep it available in case it's read
+		oam_data <= oam_rd; // Keep it available in case it's read
 	end
+
+	// The sprite fetch reads OAM2 through the row select; its read sees the enables at /CS rise.
+	if ((is_pre_render || visible) && cycle >= 9'd256 && cycle < 9'd320)
+		oam_data <= rendering_fetch ? oam_temp[{1'b0, oam_secondary_addr}] : oam_rd;
 
 	// Once started, this continues regardless of rendering status.
 	if (|eval_count && secondary_write) begin // The evaluation counter and it's subsequent increment of the oam_secondary_address seems to increment even when not rendering
@@ -844,10 +1007,11 @@ end else if (ce) begin
 	// since that uses writes to $2004. For emulation purposes, it is probably best to completely ignore
 	// writes during rendering.
 	if (oam_data_write) begin
+		refill_addr <= oam_wr_addr;
 		if (~rendering) begin
-			oam[oam_read_addr] <= (is_attr_byte) ? (oam_din & 8'hE3) : oam_din; // attr has no bits 2-4
 			oam_data <= oam_din;
-			oam_addr <= oam_addr + 1'b1;
+			if (~refresh_line)
+				oam_addr <= oam_addr + 1'b1;
 		end else begin
 			oam_addr <= {oam_addr[7:2] + 6'd1, 2'b00};
 		end
@@ -855,7 +1019,20 @@ end else if (ce) begin
 
 	if (oam_addr_write) begin
 		oam_addr <= oam_din;
+		refresh_hold <= oam_addr + 8'd1;
 	end
+
+	w3_dot      <= oam_addr_write;
+	refresh_inc <= oam_data_write && ~rendering && refresh_line;
+	if (refresh_step)
+		oam_addr <= refresh_addr;
+	else if (refresh_inc)
+		oam_addr <= oam_addr + 8'd1;
+
+	// OAMADDR leads the 2C07's by a dot everywhere else; the refresh step does not, so the OAM bus
+	// takes the stepped row at once.
+	if (refresh_step)
+		oam_data <= oam_refresh;
 
 	// Clearing takes precedence over setting
 	if (clear_secondary_addr) begin
@@ -864,6 +1041,9 @@ end else if (ce) begin
 	end
 
 end
+
+if (mclk_ce && row_copy && ~reset)
+	oam_temp[{1'b0, row_sel}] <= oam_temp[{1'b0, copy_src}];
 end // End Always
 
 endmodule
@@ -1121,10 +1301,9 @@ module PaletteRam
 	input write,
 	input [1:0] extra_bits,
 	input reset,
-	input rendering,
-	input c_corrupt,
-	input [4:0] raw_addr,
-	input in_range,
+	input corrupt,          // the read address changed from src to dst after this dot's row opened
+	input [4:0] src,
+	input [4:0] dst,
 	// savestates
 	input [63:0]  SaveStateBus_Din,
 	input [ 9:0]  SaveStateBus_Adr,
@@ -1158,11 +1337,16 @@ reg [5:0] palette [32];
 //};
 
 // If 0x0,4,8,C: mirror every 0x10
-wire corrupting = old_rendering && ~rendering && c_corrupt && in_range;
 wire [4:0] addr2 = (addr[1:0] == 0) ? {1'b0, addr[3:0]} : addr;
-wire [4:0] addr3 = corrupting ? {addr2[4], raw_addr[3:2], addr2[1:0]} : addr2;
 
-assign dout = palette[addr3];
+assign dout = palette[addr2];
+
+// A row line selects bits 4, 1 and 0 and holds every column; bits 3-2 pick the column on the data
+// line. When the row changes mid-read, the data line copies src into dst. With no address bit
+// rising, the old row stays open long enough to copy into dst's whole row, column by column.
+wire [4:0] src2 = (src[1:0] == 0) ? {1'b0, src[3:0]} : src;
+wire [4:0] dst2 = (dst[1:0] == 0) ? {1'b0, dst[3:0]} : dst;
+wire       row_copy = ~|({dst2[4], dst2[1:0]} & ~{src2[4], src2[1:0]});
 
 assign SS_PAL_BACK[0][ 5: 0] = palette[ 0]; assign SS_PAL_BACK[1][ 5: 0] = palette[1 ]; assign SS_PAL_BACK[2][ 5: 0] = palette[2 ]; assign SS_PAL_BACK[3][ 5: 0] = palette[3 ];
 assign SS_PAL_BACK[0][13: 8] = palette[ 4]; assign SS_PAL_BACK[1][13: 8] = palette[5 ]; assign SS_PAL_BACK[2][13: 8] = palette[6 ]; assign SS_PAL_BACK[3][13: 8] = palette[7 ];
@@ -1173,7 +1357,7 @@ assign SS_PAL_BACK[0][45:40] = palette[20]; assign SS_PAL_BACK[1][45:40] = palet
 assign SS_PAL_BACK[0][53:48] = palette[24]; assign SS_PAL_BACK[1][53:48] = palette[25]; assign SS_PAL_BACK[2][53:48] = palette[26]; assign SS_PAL_BACK[3][53:48] = palette[27];
 assign SS_PAL_BACK[0][61:56] = palette[28]; assign SS_PAL_BACK[1][61:56] = palette[29]; assign SS_PAL_BACK[2][61:56] = palette[30]; assign SS_PAL_BACK[3][61:56] = palette[31];
 
-reg old_rendering;
+integer c;
 
 always @(posedge clk) if (reset) begin
 	palette[ 0] <= SS_PAL[0][ 5: 0]; palette[1 ] <= SS_PAL[1][ 5: 0]; palette[2 ] <= SS_PAL[2][ 5: 0]; palette[3 ] <= SS_PAL[3][ 5: 0];
@@ -1189,10 +1373,11 @@ end else if (ce) begin
 		palette[addr2] <= din;
 	end
 
-	old_rendering <= rendering;
-
-	if (corrupting) begin
-		palette[{addr2[4], raw_addr[3:0]}] <= palette[{addr2[4], raw_addr[3:2], addr2[1:0]}];
+	if (corrupt) begin
+		if (row_copy)
+			for (c = 0; c < 4; c = c + 1)
+				palette[{dst2[4] & |dst2[1:0], c[1:0], dst2[1:0]}] <= palette[{src2[4] & |src2[1:0], c[1:0], src2[1:0]}];
+		palette[dst2] <= palette[src2];
 	end
 end
 
@@ -1313,21 +1498,24 @@ module PPU(
 	// Pin 21 voltage, Q2.21 volts, one sample per half master cycle: a then b.
 	output signed [23:0] composite_a,
 	output signed [23:0] composite_b,
-	input         cs,
-	input         RWn,
 	input         rst_behavior,
-	input         ce,
+	input         mclk_ce,          // master clock enable; low stops the divider
+	input         div_sync,         // restart the divider at the first clock of a dot
+	output        dot_ce,           // last clock of each dot
 	input         debug_dots,
-	input         reset,            // input clock  21.48 MHz / 4. 1 clock cycle = 1 pixel
-	input         cold_reset,       // power cycle
-	inout   [1:0] sys_type,         // System type. 0 = NTSC 1 = PAL 2 = Dendy 3 = Vs.
+	input         oam_corrupt,      // OAM row copies when the row select changes mid-access
+	input         reset_in,         // savestate load, or the core's clear
+	input         ss_load,          // savestate load
+	input         res,              // /RES pin
+	input   [1:0] sys_type,         // System type. 0 = NTSC 1 = PAL 2 = Dendy 3 = Vs.
 	input   [3:0] vs_ppu_type,      // NES 2.0 Vs. RGB PPU type
-	output  [5:0] color,            // output color value, one pixel outputted every clock
-	input   [7:0] din,              // input data from bus
-	output  [7:0] dout,             // output data to CPU
-	input   [2:0] ain,              // input address from CPU
-	input         read,             // read
-	input         write,            // write
+	output  [5:0] color,            // the pixel as it enters the DAC, greyscale and edge masks applied
+	input         cs_n,             // /CS pin
+	input         rw,               // R/W pin
+	input   [2:0] ain,              // A0-A2 pins
+	input   [7:0] din,              // D0-D7 pins, input
+	output  [7:0] dout,             // D0-D7 pins, output
+	output        dout_oe,          // D0-D7 pins driven
 	output reg    nmi,              // one while inside vblank
 	output        vram_r,           // read from vram active
 	output        vram_r_ex,        // use extra sprite address
@@ -1338,7 +1526,7 @@ module PPU(
 	output  [7:0] vram_dout,
 	output  [8:0] scanline,
 	output  [8:0] cycle,
-	output  [2:0] emphasis,
+	output  [2:0] emphasis,         // the emphasis that pixel gets at the DAC
 	output        hsync,
 	output        vsync,
 	output        hblank,
@@ -1348,7 +1536,9 @@ module PPU(
 	input  [1:0]  mask,
 	output        render_ena_out,
 	output        evenframe,
-	// savestates
+	// Framework only: clock control and savestates
+	output        sync_pos,         // divider sits where div_sync loads it
+	output        dot_late,         // next master clock ends the dot
 	input [63:0]  SaveStateBus_Din,
 	input [ 9:0]  SaveStateBus_Adr,
 	input         SaveStateBus_wren,
@@ -1365,7 +1555,111 @@ module PPU(
 
 wire pal_system = (sys_type == 2'b01);
 wire pal_or_dendy = pal_system || (sys_type == 2'b10);
+wire dendy_system = (sys_type == 2'b10);
+
+// Master clock divider: /4, /5 on PAL and Dendy.
+wire [2:0] div_n = pal_or_dendy ? 3'd5 : 3'd4;
+reg  [2:0] div = 3'd1;
+reg        res_d = 0;
+// /RES holds the divider at the end of a dot, so its release is a dot strobe.
+(* keep *) wire ce = (div == div_n) | (res_d & ~res);
+assign dot_ce   = ce;
+assign sync_pos = (div == 3'd1);
+assign dot_late = (div == div_n - 3'd1);
+
+// A register access acts at the first dot strobe while /CS is low.
 wire [2:0] ppu_ain;
+wire sel = ~cs_n;
+reg  acc_done;
+always @(posedge clk)
+	if (mclk_ce)
+		acc_done <= sel & (acc_done | ce);
+
+wire access = sel & ~acc_done;
+wire read   = access & rw;
+wire write  = access & ~rw;
+
+// Write latches follow D while /CS is low.
+// Display enables and the $2006 copy follow /CS rise by DISP_DLY masters, rendering enables by REND_DLY.
+localparam       DISP_DLY = 1;
+localparam       REND_DLY = 2;
+reg  [2:0] wr_ain;
+reg        wr_seen, sel_d;
+always @(posedge clk)
+	if (mclk_ce) begin
+		sel_d   <= sel;
+		if (sel) begin
+			wr_seen <= ~rw;
+			wr_ain  <= ppu_ain;
+		end
+	end
+
+wire wr_strobe = sel & ~rw;
+wire wr_end    = sel_d & ~sel & wr_seen;
+wire rd_end    = sel_d & ~sel & ~wr_seen;
+
+// Masters since the last write ended: bit n is high n+1 masters after wr_end.
+reg  [2:0] wr_after;
+reg  [2:0] rd_after;
+always @(posedge clk)
+	if (mclk_ce) begin
+		wr_after <= {wr_after[1:0], wr_end};
+		rd_after <= {rd_after[1:0], rd_end};
+	end
+
+// The byte on D when /CS rises, and writes waiting for the next dot strobe.
+reg  [7:0] wr_data;
+reg        wr_pend, rd_pend;
+always @(posedge clk)
+	if (mclk_ce) begin
+		if (sel)
+			wr_data <= din;
+		wr_pend <= (wr_pend | wr_end) & ~ce;
+		rd_pend <= (rd_pend | rd_after[2]) & ~ce;
+	end
+
+wire wr_at_ce = wr_pend | wr_end;
+
+// $2004, $2007 and the 2C07's $2003 act in the dot after the first pclk1 start after /CS reaches
+// the PPU, about 2.3 halves after the RTL's /CS rise: at the next dot strobe if /CS rose on the
+// dot's first master, else at the one after.
+reg  wr_skip, wr_pend2;
+wire wr_late = wr_end & (div >= 3'd2);
+always @(posedge clk)
+	if (mclk_ce) begin
+		wr_skip  <= (wr_skip | wr_late) & ~ce;
+		wr_pend2 <= ce ? (wr_skip | wr_late) : (wr_pend2 | (wr_end & ~wr_late));
+	end
+wire wr_dot = wr_pend2 | (wr_end & ~wr_late);
+
+// A $2007 read starts the data state machine at the first dot strobe 3 masters after /CS rise.
+wire rd_at_ce = rd_pend | rd_after[2];
+
+// The PPU keeps driving a read until about 68 ns after the real M2 fall, so D and the I/O latch
+// follow the register until the second master after /CS rise, the third on PAL's shorter master.
+// $2004 reads a latch of the OAM bus taken at the end of each dot and follows it from /CS fall;
+// so does $2002, whose sprite flags reach D without a latch.
+reg  [7:0] oam_rd;
+wire       rd_late = rd_end | rd_after[0] | (pal_system & rd_after[1]);
+wire       rd_open = (sel & rw & (ppu_ain == 3'd4 || ppu_ain == 3'd2)) | rd_late;
+assign dout_oe = (sel & rw) | rd_late;
+always @(posedge clk)
+	if (ce)
+		oam_rd <= oam_bus;
+
+// /RES restarts the divider at its release.
+wire   reset   = reset_in | res;
+
+always @(posedge clk) begin
+	res_d <= res;
+	if (div_sync)
+		div <= 3'd1;
+	else if (res_d & ~res)
+		div <= pal_system ? 3'd1 : 3'd2;    // as if it had sat at 1 through the release; the 2C07 restarts a master later
+	else if (mclk_ce)
+		div <= ce ? 3'd1 : div + 3'd1;
+end
+
 wire [7:0] ppu_status_data;
 
 // Savestates
@@ -1395,9 +1689,9 @@ eReg_SavestateV #(SSREG_INDEX_PPU_2, SSREG_DEFAULT_PPU_2) iREG_SAVESTATE_PPU_DEC
 // wire w2007 = cs_w && (ain == 3'd7);
 
 // These are stored in control register 0
-reg obj_patt, obj_patt1; // Object pattern table
-reg bg_patt, bg_patt1;  // Background pattern table
-reg obj_size, obj_size1; // 1 if sprites are 16 pixels high, else 0.
+reg obj_patt; // Object pattern table
+reg bg_patt;  // Background pattern table
+reg obj_size; // 1 if sprites are 16 pixels high, else 0.
 reg vbl_enable;  // Enable VBL flag
 reg clear; // Enable write after first vblank
 
@@ -1422,7 +1716,7 @@ initial begin
 	clear = 0;
 end
 
-reg nmi_occured;         // True if NMI has occured but not cleared.
+reg nmi_occured = 0;     // True if NMI has occured but not cleared.
 reg [7:0] vram_latch;
 
 // Clock generator
@@ -1433,22 +1727,35 @@ wire exiting_vblank;      // At the very last cycle of the vblank
 wire entering_vblank;     //
 wire is_pre_render_line;  // True while we're on the pre render scanline
 
-reg enable_playfield, enable_objects;
+reg enable_playfield, enable_objects; // display enables
+reg render_playfield, render_objects; // rendering enables
+reg rendering_cs;                     // either enable, as of /CS rise
 
-// Rendering_enabled is mostly part of the timing signals, which then get propagated. we know that
-// the spr/bg enabled registers don't apply til the write ends, and then all timing signals but one
-// then have to go through a pclk1, so that's 1-2 cycles to apply, then +1 (or more) for everything
-// except skip_dot calculation.
-reg [2:0] re_sr, eo_sr, eb_sr; // rendering enable shift register
-wire rendering_enabled = re_sr[1];
-wire eval_rendering = re_sr[0];
-wire rendering_regs = enable_objects | enable_playfield;
-assign render_ena_out = rendering_regs;
+// The enables apply after /CS rises (DISP_DLY, REND_DLY). The v increments take rendering_now and the
+// background shifters rendering_cs at the strobe that starts their dot; the sprite loads, the 339
+// sprite counters and the odd-frame skip take rendering_rows; evaluation uses REND_DLY directly, and
+// the VRAM bus and palette take it at the strobe that starts their dot (re_sr[0]).
+reg [2:0] re_sr; // rendering enable shift register
+wire rendering_regs = render_objects | render_playfield;
+// The v increments see the enables from /CS rise, the odd-frame skip a master later.
+wire rendering_now = (wr_end && wr_ain == 3'd1) ? (|wr_data[4:3] & ~clear) : rendering_cs;
+wire rendering_enabled = re_sr[0];
+// Rendering turning off reaches these decoded rows two masters later than turning on.
+wire rendering_rows = rendering_cs | rendering_regs;
+reg  spr_rendering;
+always @(posedge clk) if (ce) spr_rendering <= rendering_rows;
+reg  bg_rendering;
+always @(posedge clk) if (ce) bg_rendering <= rendering_cs;
+wire eval_rendering = rendering_regs;
+reg  rendering_v; // rendering_now at the last dot strobe, for the v register
+always @(posedge clk)
+	if (ce)
+		rendering_v <= rendering_now;
+assign render_ena_out = rendering_now;
 
 // 2C02 has an "is_vblank" flag that is true from pixel 0 of line 241 to pixel 0 of line 0;
-wire is_rendering = rendering_enabled && (scanline < 240 || is_pre_render_line);
-wire is_rendering_d = re_sr[2] && (scanline < 240 || (is_pre_render_line && cycle != 0) || (scanline == 240 && cycle == 0));
-wire is_vbe_sl;
+wire is_rendering = rendering_v && (scanline < 240 || is_pre_render_line);
+wire is_rendering_d = re_sr[0] && (scanline < 240 || (is_pre_render_line && cycle != 0) || (scanline == 240 && cycle == 0));
 
 wire clear_signal = is_pre_render_line;
 
@@ -1460,9 +1767,10 @@ wire video_sync, video_burst, video_picture_n;
 ClockGen clock(
 	.clk                 (clk),
 	.ce                  (ce),
+	.skip_late           (mclk_ce && div == div_n - 3'd1),
 	.reset               (reset),
 	.sys_type            (sys_type),
-	.is_rendering        (rendering_regs),
+	.is_rendering        (rendering_now | enable_playfield | enable_objects), // rendering_rows a master early
 	.scanline            (scanline),
 	.cycle               (cycle),
 	.is_in_vblank        (is_in_vblank),
@@ -1472,7 +1780,6 @@ ClockGen clock(
 	.entering_vblank     (entering_vblank),
 	.is_pre_render       (is_pre_render_line),
 	.short_frame         (short_frame),
-	.is_vbe_sl           (is_vbe_sl),
 	.evenframe           (evenframe),
 	.hsync               (hsync),
 	.vsync               (vsync),
@@ -1494,6 +1801,16 @@ defparam clock.USE_SAVESTATE = 1;
 wire [14:0] vram;
 wire [2:0] fine_x_scroll;
 
+// Fine X reaches the background capture through a slow, heavily loaded path, 1 master late on the
+// 2C02 and 2 on PAL and Dendy. On the NES and PAL boards /CS reaches the PPU about 51 ns after M2
+// rises, so a stale byte on D enters its fine X latch a master later.
+reg  [2:0] fine_x_d1, fine_x_d2;
+always @(posedge clk)
+	if (mclk_ce) begin
+		fine_x_d1 <= fine_x_scroll;
+		fine_x_d2 <= fine_x_d1;
+	end
+
 VramAddressGen vram0(
 	.clk           (clk),
 	.ce            (ce),
@@ -1501,9 +1818,15 @@ VramAddressGen vram0(
 	.clear         (clear),
 	.is_rendering  (is_rendering),
 	.ain           (ppu_ain),
-	.din           (ppu_dbus),
+	.din           (din),
 	.read          (read),
-	.write         (write),
+	.mclk_ce       (mclk_ce),
+	.wr_strobe     (wr_strobe),
+	.x_open        (wr_strobe & (sel_d | dendy_system)),
+	.nt_open       (wr_strobe & (sel_d | dendy_system)),
+	.toggle_w      (wr_end && (wr_ain == 3'd5 || wr_ain == 3'd6)),
+	.copy_w        (wr_after[DISP_DLY] && wr_ain == 3'd6),
+	.incr_w        (wr_end && wr_ain == 3'd0),
 	.is_pre_render (is_pre_render_line),
 	.trigger_2007  (vram_w_ppudata || vram_r_ppudata),
 	.cycle         (cycle),
@@ -1528,18 +1851,18 @@ wire in_visible_frame = (scanline < 240 || is_pre_render_line) && cycle > 0 && c
 wire out_of_clip = cycle > 8'd8;
 
 // Cycle 0 is excluded because the H_LT_256R signal is delayed by a pixel, so 0 is missed.
-wire bgp_en = ((in_visible_frame || (cycle >= 321 && cycle <= 336))) && rendering_enabled;
+wire bgp_en = ((in_visible_frame || (cycle >= 321 && cycle <= 336))) && bg_rendering;
 
 BgPainter bg_painter(
 	.clk            (clk),
 	.pclk0          (ce),
 	.clear          (reset),
-	.latch_nametable(cycle[2:0] == 2 && rendering_enabled),
+	.latch_nametable(cycle[2:0] == 2 && bg_rendering),
 	.latch_attrtable(cycle[2:0] == 4),
 	.latch_pattern1 (cycle[2:0] == 6),
 	.latch_pattern2 (cycle[2:0] == 0),
 	.enable         (bgp_en),
-	.fine_x_scroll  (fine_x_scroll),
+	.fine_x_scroll  (pal_or_dendy ? fine_x_d2 : fine_x_d1),
 	.vram_v         (vram),
 	.name_table     (bg_name_table),
 	.vram_data      (vram_din),
@@ -1547,7 +1870,7 @@ BgPainter bg_painter(
 );
 
 // Blank out BG in the leftmost 8 pixels
-wire show_bg_on_pixel = (playfield_clip || out_of_clip) && eb_sr[1];
+wire show_bg_on_pixel = (playfield_clip || out_of_clip) && enable_playfield;
 wire [3:0] bg_pixel = {bg_pixel_noblank[3:2], show_bg_on_pixel ? bg_pixel_noblank[1:0] : 2'b00};
 
 wire [31:0] oam_bus_ex;
@@ -1555,27 +1878,80 @@ wire masked_sprites;
 
 wire [8:0] scanline_nopr = is_pre_render_line ? (pal_or_dendy ? 9'd311 : 9'd261) : scanline;
 
+// pclk1 is the last two masters of the dot; on PAL and Dendy the split of the five is a guess.
+wire oam_open = (div >= div_n - 3'd1);
+
+// The row select is rendering_3 through two gates and the row predecode, about 75 ns after /CS
+// rises at the pin, which itself lags M2: two masters after the RTL's /CS rise.
+reg  rendering_row;
+always @(posedge clk)
+	if (mclk_ce)
+		rendering_row <= rendering_cs;
+
+// The $2003 latch follows D while /CS is low and holds the byte until OAMADDR loads it, a dot
+// later on PAL and Dendy when /CS rose late in the dot. With the board's /CS lag and the row
+// predecode, the select sees it a master later.
+wire       oam_latch_open = wr_strobe && ppu_ain == 3'd3;
+wire       oam_load_pend  = pal_or_dendy ? (wr_end || wr_skip || wr_pend2) : (wr_end || wr_pend);
+reg        oam_latch_on;
+reg  [4:0] oam_latch_row;
+reg  [2:0] oam_latch_col;
+always @(posedge clk)
+	if (mclk_ce) begin
+		oam_latch_on  <= oam_latch_open || (oam_load_pend && wr_ain == 3'd3);
+		oam_latch_row <= oam_latch_open ? din[7:3] : wr_data[7:3];
+		oam_latch_col <= oam_latch_open ? din[2:0] : wr_data[2:0];
+	end
+
+// RMW on $2004 (NTSC). The OAM cell follows the I/O latch until the write's dot ends, so a second
+// write already on D by then overwrites the first write's byte. A second write the PPU first sees
+// from pclk1 of that dot is lost, as on $2007.
+wire       w4_start = sel & ~sel_d & ~rw & (ppu_ain == 3'd4);
+reg  [1:0] w4_dot;
+reg        w4_lost;
+always @(posedge clk)
+	if (mclk_ce) begin
+		if (ce)
+			w4_dot <= {w4_dot[0], wr_dot && wr_ain == 3'd4 && ~w4_lost && ~pal_or_dendy};
+		if (w4_start)
+			w4_lost <= (w4_dot[0] && div >= 3'd2) || (w4_dot[1] && div == 3'd1);
+		else if (wr_dot && ce)
+			w4_lost <= 1'b0;
+	end
+wire       oam_refill = w4_dot[0] && sel && ~rw;
+
 OAMEval spriteeval (
 	.clk               (clk),
 	.ce                (ce),
 	.reset             (reset),
 	.end_of_line       (end_of_line),
 	.rendering_enabled (eval_rendering),
-	.obj_size          (obj_size1),
+	.obj_size          (obj_size),
 	.scanline          (scanline_nopr),
 	.cycle             (cycle),
 	.clear_signal      (clear_signal),
 	.oam_bus           (oam_bus),
 	.oam_bus_ex        (oam_bus_ex),
-	.oam_addr_write    (write && (ppu_ain == 3)),
-	.oam_data_write    (write && (ppu_ain == 4)),
-	.oam_din           (ppu_dbus),
+	.oam_addr_write    ((pal_or_dendy ? wr_dot : wr_at_ce) && wr_ain == 3'd3),
+	.oam_data_write    (wr_dot && wr_ain == 3'd4 && ~w4_lost),
+	.oam_din           (wr_data),
+	.oam_din_next      ((mclk_ce && sel) ? din : wr_data),
+	.oam_refill        (oam_refill),
+	.refill_din        (din),
 	.in_range          (in_range),
 	.overflow          (sprite_overflow),
 	.sprite0           (obj0_on_line),
-	.is_vbe            (is_vbe_sl),
 	.is_pre_render     (is_pre_render_line),
 	.PAL               (pal_system),
+	.mclk_ce           (mclk_ce),
+	.oam_open          (oam_open),
+	.rendering_row     (rendering_row),
+	.rendering_fetch   (rendering_now),
+	// The 2C07 and UA6538 apply $2003 and rendering changes at dot boundaries, so they copy no rows.
+	.oam_corrupt       (oam_corrupt && ~pal_or_dendy),
+	.oam_addr_bus      (oam_latch_on),
+	.oam_bus_row       (oam_latch_row),
+	.oam_bus_col       (oam_latch_col),
 	.masked_sprites    (masked_sprites),
 	 // savestates
 	.SaveStateBus_Din       (SaveStateBus_Din        ),
@@ -1609,12 +1985,12 @@ SpriteAddressGen address_gen(
 	.clk       (clk),
 	.ce        (ce),
 	.rendering (rendering_enabled),
-	.in_range  (in_range & rendering_enabled),
+	.in_range  (in_range & rendering_v),  // the enable its OAM2 byte was read with
 	.enabled   (sprite_load_en),  // Load sprites between 257..320
-	.obj_size  (obj_size1),
+	.obj_size  (obj_size),
 	.scanline  (scanline_nopr),
-	.obj_patt  (obj_patt1),               // Object size and pattern table
-	.temp      (~is_rendering ? 8'hFF : oam_bus),                // Info from temp buffer.
+	.obj_patt  (obj_patt),               // Object size and pattern table
+	.temp      ((scanline < 240 || is_pre_render_line) ? oam_bus : 8'hFF), // OAM bus, which reads OAMADDR once rendering is off
 	.vram_addr (sprite_vram_addr),       // [out] VRAM Address that we want data from
 	.vram_data (vram_din),               // [in] Data at the specified address
 	.load      (spriteset_load),
@@ -1631,9 +2007,9 @@ SpriteAddressGenEx address_gen_ex(
 	.ce             (ce),
 	.rendering      (rendering_enabled),
 	.enabled        (sprite_load_en),  // Load sprites between 256..319
-	.obj_size       (obj_size1),
+	.obj_size       (obj_size),
 	.scanline       (scanline_nopr[7:0]),
-	.obj_patt       (obj_patt1),               // Object size and pattern table
+	.obj_patt       (obj_patt),               // Object size and pattern table
 	.temp           (~is_rendering ? 32'hFFFFFFFF : oam_bus_ex),                // Info from temp buffer.
 	.vram_addr      (sprite_vram_addr_ex),    // [out] VRAM Address that we want data from
 	.vram_data      (vram_din),               // [in] Data at the specified address
@@ -1652,7 +2028,7 @@ SpriteSet sprite_gen(
 	.ce            (ce),
 	.enable        (in_visible_frame), // Enable between 1..256 if rendering enabled
 	.counting      (sprite_sr[2]),
-	.rendering     (rendering_enabled),
+	.rendering     (spr_rendering),
 	.load          (spriteset_load),
 	.load_in       (spriteset_load_in),
 	.load_ex       (spriteset_load_ex),
@@ -1663,7 +2039,7 @@ SpriteSet sprite_gen(
 );
 
 // Blank out obj in the leftmost 8 pixels?
-wire show_obj_on_pixel = (object_clip || out_of_clip) && eo_sr[1];
+wire show_obj_on_pixel = (object_clip || out_of_clip) && enable_objects;
 wire [4:0] obj_pixel = {obj_pixel_noblank[4:2], show_obj_on_pixel ? obj_pixel_noblank[1:0] : 2'b00};
 
 reg sprite0_hit_bg;            // True if sprite#0 has collided with the BG in the last frame.
@@ -1687,7 +2063,7 @@ always @(posedge clk) begin
 		if (!sprite_sr[2])
 			sprite_sr <= {sprite_sr[2:0], 1'b0};
 		if (cycle == 339 && in_rendering_frame)
-			sprite_sr <= {3'b000, re_sr[2]};
+			sprite_sr <= {3'b000, rendering_rows};
 		if (cycle == 256)
 			sprite_sr <= {4'b0000};
 		if (clear_signal) begin
@@ -1697,6 +2073,36 @@ always @(posedge clk) begin
 		end
 	end
 end
+
+// The chip sets sprite 0 hit in pclk1 of the dot after the one that draws the pixel here, sets
+// overflow a dot after the evaluation step that finds it, and clears both with vblank at the start
+// of pre-render dot 1. Its $2002 flag outputs then take 2 masters longer than a $2004 byte to reach
+// the CPU's latch (3 masters on the 2C07's shorter master; Dendy follows its 8-master M2 with 2).
+reg  s0_flag, ov_flag;
+reg  [2:0] s0_out, ov_out;
+wire [2:0] s0_div = pal_or_dendy ? 3'd3 : 3'd2;
+always @(posedge clk) begin
+	if (reset) begin
+		s0_flag <= SS_PPU[0];
+		ov_flag <= sprite_overflow;
+		s0_out  <= {3{SS_PPU[0]}};
+		ov_out  <= {3{sprite_overflow}};
+	end else begin
+		if (mclk_ce && div == s0_div)
+			s0_flag <= sprite0_hit_bg;
+		if (ce) begin
+			ov_flag <= sprite_overflow & ~clear_signal;
+			if (clear_signal)
+				s0_flag <= 1'b0;
+		end
+		if (mclk_ce) begin
+			s0_out <= {s0_out[1:0], s0_flag};
+			ov_out <= {ov_out[1:0], ov_flag};
+		end
+	end
+end
+wire s0_seen = pal_system ? s0_out[2] : s0_out[1];
+wire ov_seen = pal_system ? ov_out[2] : ov_out[1];
 
 wire [4:0] pixel;
 wire pixel_is_obj;
@@ -1767,15 +2173,15 @@ always_comb begin
 		else if (sprite_load_en)
 			vram_a = {1'b0, sprite_vram_addr};                            // Sprite pattern table during sprite loadout
 		else
-			vram_a = {1'b0, bg_patt1, bg_name_table, pattern_table_upper, vram[14:12]}; // Background pattern table otherwise
+			vram_a = {1'b0, bg_patt, bg_name_table, pattern_table_upper, vram[14:12]}; // Background pattern table otherwise
 	end
 end
 
 // Read from VRAM, either when user requested a manual read, or when we're generating pixels.
-wire vram_r_ppudata = read_2007_delayed[4];
-wire vram_w_ppudata = write_2007_delayed[3];
+wire vram_r_ppudata = read_2007_delayed[2];
+wire vram_w_ppudata = write_2007_delayed[1];
 
-wire ALE = (is_rendering_d && ~read_cycle) | (read_2007_delayed[2] || write_2007_delayed[2]);
+wire ALE = (is_rendering_d && ~read_cycle) | (read_2007_delayed[0] || write_2007_delayed[0]);
 
 wire [7:0] vram_din = vram_r ? vram_dbus_in : (vram_w ? vram_dout : (ALE ? vram_a[7:0] : vram_dbus_in));
 
@@ -1785,7 +2191,7 @@ assign vram_r = vram_r_ppudata | (is_rendering_d && read_cycle && (cycle != 0 ||
 assign vram_w = ~vram_r && vram_w_ppudata && !is_pal_address; // R&W at the same time should yield to read most of the time
 
 // Value currently being written to video ram
-assign vram_dout = ALE ? vram_a[7:0] : ppu_dbus;
+assign vram_dout = (ALE || (w7_garble && vram_w_ppudata)) ? vram_a[7:0] : wr_strobe ? din : ppu_dbus;
 
 reg [7:0] vram_pins;
 
@@ -1819,7 +2225,6 @@ always @(posedge clk) begin
 	end
 end
 
-reg [5:0] color_pipe[4];
 wire [5:0] color2;
 wire pal_writes_valid = is_pal_address && ~is_rendering;
 // On a real system if master_mode is set the ext pins would also be used for palette address, but
@@ -1827,6 +2232,27 @@ wire pal_writes_valid = is_pal_address && ~is_rendering;
 wire [4:0] pram_addr = is_rendering && in_visible_frame ? pixel : (pal_writes_valid ? vram[4:0] : 5'b00000);
 
 wire in_rendering_frame = scanline < 240 || is_pre_render_line;
+
+// Turning rendering off moves the palette read from the pixel to v[4:0] through a slow select.
+// When /CS rises a master before the dot strobe, the select lands after the next dot's row has
+// opened, and that row takes the pixel's entry. Bit 4 is latched after the select and keeps the pixel's.
+wire pal_in_range = attribute_read ? (&{vram[13:12], vram_a[11:8]}) : (&vram[13:8]);
+wire pal_off_wr = wr_end && wr_ain == 3'd1 && rendering_cs && ~(|wr_data[4:3] & ~clear) && sys_type == 2'b00;
+reg  pal_off_late, pal_off_dot;
+reg  [4:0] pal_pixel;
+always @(posedge clk)
+	if (reset) begin
+		pal_off_late <= 0;
+		pal_off_dot  <= 0;
+	end else if (mclk_ce) begin
+		if (dot_late)
+			pal_off_late <= pal_off_wr;
+		if (pal_off_wr)
+			pal_pixel <= (is_rendering && in_visible_frame) ? pixel : 5'd0;
+		if (ce)
+			pal_off_dot <= pal_off_late;
+	end
+wire pal_corrupt = ce && in_rendering_frame && pal_in_range && pal_off_dot;
 
 PaletteRam palette_ram(
 	.clk          (clk),
@@ -1836,11 +2262,9 @@ PaletteRam palette_ram(
 	.din          (ppu_dbus[5:0]),  // Value to write
 	.dout         (color2),    // Output color
 	.write        (vram_w_ppudata && pal_writes_valid), // Condition for writing
-	// Palette corruption signals
-	.rendering    (rendering_enabled),
-	.c_corrupt    (attribute_read ? (&{vram[13:12], vram_a[11:8]}) : &vram[13:8]), // Corrupt palette writes
-	.raw_addr     (vram[4:0]),
-	.in_range     (in_rendering_frame),
+	.corrupt      (pal_corrupt),
+	.src          (pal_pixel),
+	.dst          ({pal_pixel[4], vram[3:0]}),
 	// savestates
 	.SaveStateBus_Din  (SaveStateBus_Din ),
 	.SaveStateBus_Adr  (SaveStateBus_Adr ),
@@ -1850,9 +2274,25 @@ PaletteRam palette_ram(
 );
 
 reg [4:0] write_2007_delayed;
+
+// RMW on $2007. The PPU sees /CS about a master late. A second write it sees before pclk1 of the
+// first write's ALE dot pulls the first write's /WR into that dot, so the first write stores the
+// address byte on AD. One it first sees from that pclk1 until the next is lost, and the first
+// write stores the byte the second put on D.
+wire w7_start = sel & ~sel_d & ~rw & (ppu_ain == 3'd7);
+reg  w7_lost, w7_garble;
+always @(posedge clk)
+	if (mclk_ce) begin
+		if (w7_start)
+			w7_lost <= (write_2007_delayed[0] && div >= 3'd2) || (write_2007_delayed[1] && div == 3'd1);
+		else if (wr_dot && ce)
+			w7_lost <= 1'b0;
+		if (write_2007_delayed[0] && div == 3'd2)
+			w7_garble <= sel_d & sel & ~rw & (ppu_ain == 3'd7);
+	end
 reg [4:0] read_2007_delayed;
 
-wire write_2001 = (write && ppu_ain == 1);
+wire write_2001 = wr_strobe && ppu_ain == 3'd1;
 wire pal_mask = ~|scanline || cycle < 3 || cycle > 254;
 wire auto_mask = (mask == 2'b11) && ~object_clip && ~playfield_clip;
 wire mask_left = ~out_of_clip && ((|mask && ~&mask) || auto_mask);
@@ -1860,9 +2300,7 @@ wire mask_right = cycle > 248 && mask == 2'b10;
 
 // PAL/Dendy masks scanline 0 and 2 pixels on each side with black.
 wire mask_pal = pal_or_dendy && pal_mask;
-wire in_draw_range = ~(cycle >= 271 && cycle <= 328) && ~vblank;
-wire grayscale_bit = write_2001 ? ppu_dbus[0] : grayscale;
-wire not_grayscale = ((in_draw_range || (vram_r_ppudata && is_pal_address))) && ~grayscale_bit;
+wire grayscale_bit = (write_2001 && ~pal_system) ? din[0] : grayscale;
 wire [5:0] edge_mask_color;
 
 vs_edge_mask_color edge_mask_color_lut
@@ -1874,7 +2312,7 @@ vs_edge_mask_color edge_mask_color_lut
 
 debug_dots debug_d(
 	.enable     (debug_dots),
-	.color      (color0),
+	.color      (dac_color),
 	.custom1    (0),
 	.custom2    (spr0_hit),
 	.w2000      (write && ppu_ain == 0),
@@ -1890,34 +2328,49 @@ debug_dots debug_d(
 	.new_color  (color)
 );
 
-wire [5:0] color0 = (not_grayscale ? color_pipe[0] : {color_pipe[0][5:4], 4'b0});
-wire [5:0] color1 = (mask_right | mask_left | mask_pal) ? edge_mask_color : color2;
 
-wire clear_nmi = (clear_signal | (read && ppu_ain == 2));
-wire set_nmi = entering_vblank & ~clear_nmi;
+// The vblank flag is set during pclk0 of dot 241:1. A $2002 read holds it clear while /CS is low
+// and until its rise has reached the flag through the board decode, 45-50 ns: one master past /CS
+// rise on NTSC, two on PAL, none on Dendy. So only a set pulse that outlasts that survives. The
+// read buffer follows the flag until the read starts and holds until it ends, and a pulse starting
+// with the read is caught.
+reg  vbl_dot1, vbl_rd_buf;
+wire rd2002 = sel & rw & (ppu_ain == 3'd2);
+wire clr2002 = rd2002 | (((rd_end & ~dendy_system) | (pal_system & rd_after[0])) & (wr_ain == 3'd2));
+wire rd2002_late = rd_late & (wr_ain == 3'd2);
+wire vbl_set = vbl_dot1 & (div <= 3'd2);
+always @(posedge clk) begin
+	if (ce)
+		vbl_dot1 <= entering_vblank;
+	if (mclk_ce && (~rd2002 | ~sel_d) && ~rd2002_late)
+		vbl_rd_buf <= nmi_occured | vbl_set;
+end
 
 vs_ppu_register_decode vs_register_decode
 (
 	.enable(sys_type == 2'b11),
 	.ppu_type(vs_ppu_type),
 	.cpu_ain(ain),
-	.status_flags({nmi_occured, (spr0_hit || sprite0_hit_bg) & ~clear_signal,
-			sprite_overflow & ~clear_signal}),
+	.status_flags({vbl_rd_buf, s0_seen, ov_seen}),
 	.status_open_bus(latched_dout[4:0]),
 	.ppu_ain(ppu_ain),
 	.status_data(ppu_status_data)
 );
 
-wire [7:0] ppu_dbus =
-	write ? din :
-	read ? (
-		(ppu_ain == 2) ? ppu_status_data : // PPUSTATUS
-		(ppu_ain == 4) ? oam_bus : // OAMDATA
-		(ppu_ain == 7) ? (is_pal_address ? {latched_dout[7:6], (grayscale ? {color1[5:4], 4'b0000} : color1)} : vram_latch) : // PPUDATA
-		latched_dout) :
+// After /CS rise the read value follows the register last read.
+wire [2:0] rd_ain = sel ? ppu_ain : wr_ain;
+wire [7:0] rd_dbus =
+	(rd_ain == 2) ? ppu_status_data : // PPUSTATUS
+	(rd_ain == 4) ? oam_rd : // OAMDATA
+	(rd_ain == 7) ? (is_pal_address ? {latched_dout[7:6], (grayscale ? {color2[5:4], 4'b0000} : color2)} : vram_latch) : // PPUDATA
 	latched_dout;
 
-assign emphasis = {write_2001 ? ppu_dbus[7] : emph_reg[2], emph_reg[1], emph_reg[0]}; // behavior of 2c07 is unknown so oh well.
+wire [7:0] ppu_dbus =
+	write ? din :
+	read ? rd_dbus :
+	latched_dout;
+
+wire [2:0] emph_now = {(write_2001 && ~pal_system) ? din[7] : emph_reg[2], emph_reg[1], emph_reg[0]};
 
 assign SS_PPU_BACK[    1] = obj_patt;
 assign SS_PPU_BACK[    2] = bg_patt;
@@ -1943,59 +2396,80 @@ always @(posedge clk) begin
 		object_clip      <= SS_PPU[    7]; // 0; // 2001 resets to 0
 		enable_playfield <= SS_PPU[    8]; // 0; // 2001 resets to 0
 		enable_objects   <= SS_PPU[    9]; // 0; // 2001 resets to 0
+		render_playfield <= SS_PPU[    8];
+		render_objects   <= SS_PPU[    9];
+		rendering_cs     <= SS_PPU[    8] | SS_PPU[    9];
 		emph_reg         <= SS_PPU[12:10]; // 0; // 2001 resets to 0
-		nmi_occured      <= SS_PPU[   13]; // 0; // wasn't reset before!
+		if (ss_load)                         // /RES leaves the vblank flag alone
+			nmi_occured  <= SS_PPU[   13];
 		re_sr            <= SS_PPU[36:34]; // 0; // rendering disabled on reset
-	end else if (ce) begin
-		// These are use combinationally so they have to be delayed to the end of M2
-		obj_patt1 <= obj_patt;
-		bg_patt1  <= bg_patt;
-		obj_size1 <= obj_size;
-		re_sr <= {re_sr[1:0], rendering_regs};
-		eo_sr <= {eo_sr[1:0], enable_objects};
-		eb_sr <= {eb_sr[1:0], enable_playfield};
-		if (write) begin
-			case (ppu_ain)
-				0: begin // PPU Control Register 1
-					// t:....BA.. ........ = d:......BA
-					obj_patt <= ppu_dbus[3];
-					bg_patt <= ppu_dbus[4];
-					obj_size <= ppu_dbus[5];
-					vbl_enable <= ppu_dbus[7];
+	end else begin
+		if (ce) begin
+			re_sr <= {re_sr[1:0], rendering_regs};
+			if (clear_signal)
+				nmi_occured <= 0;
+		end
+		if (mclk_ce) begin
+			// https://wiki.nesdev.com/w/index.php/NMI
+			if (clr2002)
+				nmi_occured <= 0;
+			else if (vbl_set)
+				nmi_occured <= 1;
+			// NMI enable follows D while the write strobe is open, and on the 2C02 greyscale and blue
+			// emphasis do too. The 2C07 takes them when /CS rises. On NTSC /CS reaches the NMI enable
+			// latch a master late. The 2C07 and UA6538 hold the enable's output while the strobe is
+			// open, so it changes with the other control bits.
+			if (wr_strobe && sel_d && ppu_ain == 3'd0 && ~pal_or_dendy)
+				vbl_enable <= din[7] & ~clear;
+			if (wr_strobe && ppu_ain == 3'd1 && ~pal_system) begin
+				grayscale   <= din[0] & ~clear;
+				emph_reg[2] <= din[7] & ~clear;
+			end
+			// The other control bits take the written byte with the display enables.
+			if (wr_after[DISP_DLY - 1] && wr_ain == 3'd0) begin
+				if (pal_or_dendy)
+					vbl_enable <= wr_data[7] & ~clear;
+				obj_patt <= wr_data[3] & ~clear;
+				bg_patt  <= wr_data[4] & ~clear;
+				obj_size <= wr_data[5] & ~clear;
+			end
+			if (wr_end && wr_ain == 3'd1) begin
+				if (pal_system) begin
+					grayscale   <= wr_data[0] & ~clear;
+					emph_reg[2] <= wr_data[7] & ~clear;
 				end
-
-				1: begin // PPU Control Register 2
-					grayscale <= ppu_dbus[0];
-					playfield_clip <= ppu_dbus[1];
-					object_clip <= ppu_dbus[2];
-					enable_playfield <= ppu_dbus[3];
-					enable_objects <= ppu_dbus[4];
-					emph_reg <= pal_or_dendy ? {ppu_dbus[7], ppu_dbus[5], ppu_dbus[6]} : ppu_dbus[7:5];
-				end
-			endcase
-			if (clear) begin
-				obj_patt         <= 'd0;
-				bg_patt          <= 'd0;
-				obj_size         <= 'd0;
-				vbl_enable       <= 'd0;
-				grayscale        <= 'd0;
-				playfield_clip   <= 'd0;
-				object_clip      <= 'd0;
-				enable_playfield <= 'd0;
-				enable_objects   <= 'd0;
-				emph_reg         <= 'd0;
+				emph_reg[1:0] <= (pal_or_dendy ? {wr_data[5], wr_data[6]} : wr_data[6:5]) & {2{~clear}};
+				rendering_cs  <= rendering_now;
+			end
+			if (wr_after[DISP_DLY - 1] && wr_ain == 3'd1) begin
+				playfield_clip   <= wr_data[1] & ~clear;
+				object_clip      <= wr_data[2] & ~clear;
+				enable_playfield <= wr_data[3] & ~clear;
+				enable_objects   <= wr_data[4] & ~clear;
+			end
+			if (wr_after[REND_DLY - 1] && wr_ain == 3'd1) begin
+				render_playfield <= wr_data[3] & ~clear;
+				render_objects   <= wr_data[4] & ~clear;
 			end
 		end
-		// https://wiki.nesdev.com/w/index.php/NMI
-		if (set_nmi)
-			nmi_occured <= 1;
-		if (clear_nmi)
-			nmi_occured <= 0;
 	end
 end
 
 // If we're triggering a VBLANK NMI
-assign nmi = nmi_occured && vbl_enable;
+wire flag_on = nmi_occured | (vbl_set & ~clr2002);
+
+// A set flag reaches INT 2 masters late on the 2C02 and 2C07 (about 75 ns before the CPU's phi2
+// fall) and 3 on Dendy: the flag latch, _int and the pad driver's gate all rise through loads. The NMI enable is not delayed here, because D
+// already reaches it late. Clearing either one releases INT at once. Reset (and a savestate load)
+// takes the restored level at once.
+reg  [2:0] flag_rise;
+always @(posedge clk)
+	if (reset)
+		flag_rise <= {3{flag_on}};
+	else if (mclk_ce)
+		flag_rise <= {flag_rise[1:0], flag_on};
+wire flag_late = (&flag_rise[1:0]) & (flag_rise[2] | ~dendy_system);
+assign nmi = flag_on & flag_late & vbl_enable;
 
 // Last data on bus is persistent
 reg [7:0] latched_dout;
@@ -2034,10 +2508,9 @@ always @(posedge clk) begin
 		// 2007 reads/writes are very special. They wait for the read to end, then
 		// enter a shift register that is high for 2 cycles 2 full cycle after the end
 		// to 3 full cycles after the end.
-		read_2007_delayed <= {read_2007_delayed[3:0], (read && (ppu_ain == 7))};
-		write_2007_delayed <= {write_2007_delayed[3:0], (write && (ppu_ain == 7))};
+		read_2007_delayed <= {read_2007_delayed[3:0], (rd_at_ce && (wr_ain == 3'd7))};
+		write_2007_delayed <= {write_2007_delayed[3:0], (wr_dot && (wr_ain == 3'd7) && ~w7_lost)};
 
-		color_pipe <= '{color1, color_pipe[0], color_pipe[1], color_pipe[2]};
 
 		latched_dout <= ppu_dbus;
 
@@ -2051,6 +2524,12 @@ always @(posedge clk) begin
 		else
 			latched_dout[4:0] <= 5'b00000;
 	end
+
+	// The I/O latch follows D while a write holds /CS low.
+	if (mclk_ce && sel && ~rw)
+		latched_dout <= din;
+	if (mclk_ce && rd_open)
+		latched_dout <= rd_dbus;
 
 	if (read) begin
 		case (ppu_ain)
@@ -2097,7 +2576,19 @@ always @(posedge clk) begin
 	end
 end
 
-assign dout = latched_dout;
+// The D pads pull down within a master but pull up slowly (about 55 and 85 ns). D0-D4 also carry
+// the controller port buffers, so a bit that rose there in the master before M2 fell misses the
+// CPU. The drive ends before the byte after the first post-rise master reaches the pins, so the
+// bus keeps that byte; the I/O latch still follows to the end.
+wire [7:0] d_val = rd_open ? rd_dbus : latched_dout;
+reg  [7:0] d_last, d_last2;
+always @(posedge clk)
+	if (mclk_ce) begin
+		d_last  <= d_val;
+		d_last2 <= d_last;
+	end
+assign dout = dendy_system ? d_val : (pal_system & rd_after[1]) ? d_last2 :
+              rd_after[0] ? d_last : (d_val & {3'b111, d_last[4:0]});
 
 ////////// COMPOSITE VIDEO GENERATION //////////
 // Most of this is in functions because the real system does it on both posedge and negedge of the
@@ -2112,11 +2603,18 @@ wire video_pclk1 = ~video_pclk0;
 
 // One dot delay
 reg [5:0] video_palette;
-always @(posedge clk) if (ce) video_palette <= color2;
+reg [1:0] video_mask;   // the chip's PAL border, the OSD edge masks
+always @(posedge clk) if (ce) begin
+	video_palette <= color2;
+	video_mask    <= {mask_pal, mask_right | mask_left};
+end
 
 wire [5:0] video_phase, video_phase_n_a, video_phase_n_b;
 wire [11:0] video_dac_select_a, video_dac_select_b;
 wire video_tint;
+wire [5:0] video_pixel_index;
+wire [1:0] video_pixel_mask;
+wire video_pixel_grey;
 
 ppu_video_phase video_carrier(
 	.clk              (clk),
@@ -2136,14 +2634,31 @@ ppu_video_color video_color(
 	.sync             (video_sync),
 	.burst            (video_burst),
 	.picture_n        (video_picture_n),
-	.emphasis_n       (~emphasis),
+	.emphasis_n       (~emph_now),
 	.phase            (video_phase),
 	.phase_n_a        (video_phase_n_a),
 	.phase_n_b        (video_phase_n_b),
 	.dac_select_a     (video_dac_select_a),
 	.dac_select_b     (video_dac_select_b),
-	.tint             (video_tint)
+	.tint             (video_tint),
+	.mask             (video_mask),
+	.pixel_index      (video_pixel_index),
+	.pixel_mask       (video_pixel_mask),
+	.pixel_grey       (video_pixel_grey)
 );
+
+// The colour and emphasis outputs, one value per pixel, taken in the last master the pixel spends at
+// the DAC, so the emphasis is any that reached the DAC while the pixel was there. The 2C07 blanks
+// its border after greyscale; the OSD masks stand in for a pixel and are greyed like one.
+reg  [5:0] dac_color;
+reg  [2:0] dac_emphasis;
+wire [5:0] osd_mask_color = video_pixel_grey ? {edge_mask_color[5:4], 4'd0} : edge_mask_color;
+always @(posedge clk)
+	if (video_ce_sr[1]) begin
+		dac_color    <= video_pixel_mask[1] ? edge_mask_color : video_pixel_mask[0] ? osd_mask_color : video_pixel_index;
+		dac_emphasis <= emph_now;
+	end
+assign emphasis = dac_emphasis;
 
 ppu_video_dac video_dac(
 	.clk              (clk),
@@ -2199,7 +2714,11 @@ module ppu_video_color (
 	input wire [5:0] phase_n_b,
 	output wire [11:0] dac_select_a,
 	output wire [11:0] dac_select_b,
-	output wire tint
+	output wire tint,
+	input wire [1:0] mask,          // the RGB edge masks cover this pixel
+	output wire [5:0] pixel_index,  // the pixel at the DAC: luma and hue, greyscale applied
+	output wire [1:0] pixel_mask,
+	output wire pixel_grey          // its hue was cleared (greyscale or outside the picture)
 );
 
 wire hue_pass = ~(monochrome | (palette_read_n & picture_n));
@@ -2208,6 +2727,8 @@ wire [1:0] luma_in = palette[5:4];
 
 reg [3:0] hue_p1_q, hue_p2_q, hue_p3_q;
 reg [1:0] luma_p1_q, luma_p2_q, luma_p3_q;
+reg [1:0] mask_p1_q, mask_p2_q, mask_p3_q;
+reg grey_p1_q, grey_p2_q, grey_p3_q;
 reg burst_q, sync_q, pixel_q;
 
 wire [3:0] hue_p1  = pclk1 ? hue_in  : hue_p1_q;
@@ -2216,6 +2737,15 @@ wire [3:0] hue_p2  = pclk0 ? hue_p1  : hue_p2_q;
 wire [1:0] luma_p2 = pclk0 ? luma_p1 : luma_p2_q;
 wire [3:0] hue_p3  = pclk1 ? hue_p2  : hue_p3_q;
 wire [1:0] luma_p3 = pclk1 ? luma_p2 : luma_p3_q;
+wire [1:0] mask_p1 = pclk1 ? mask    : mask_p1_q;
+wire [1:0] mask_p2 = pclk0 ? mask_p1 : mask_p2_q;
+wire [1:0] mask_p3 = pclk1 ? mask_p2 : mask_p3_q;
+wire grey_p1 = pclk1 ? ~hue_pass : grey_p1_q;
+wire grey_p2 = pclk0 ? grey_p1   : grey_p2_q;
+wire grey_p3 = pclk1 ? grey_p2   : grey_p3_q;
+assign pixel_index = {luma_p3, hue_p3};
+assign pixel_mask  = mask_p3;
+assign pixel_grey  = grey_p3;
 wire burst_l = pclk1 ? burst : burst_q;
 wire sync_l  = pclk1 ? sync  : sync_q;
 
@@ -2279,6 +2809,10 @@ always @(posedge clk) begin
 		luma_p1_q <= luma_in;
 		hue_p3_q  <= hue_p2;
 		luma_p3_q <= luma_p2;
+		mask_p1_q <= mask;
+		mask_p3_q <= mask_p2;
+		grey_p1_q <= ~hue_pass;
+		grey_p3_q <= grey_p2;
 		burst_q   <= burst;
 		sync_q    <= sync;
 		pixel_q   <= pixel_in;
@@ -2286,6 +2820,8 @@ always @(posedge clk) begin
 	if (pclk0) begin
 		hue_p2_q  <= hue_p1;
 		luma_p2_q <= luma_p1;
+		mask_p2_q <= mask_p1;
+		grey_p2_q <= grey_p1;
 	end
 end
 
