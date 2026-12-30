@@ -801,7 +801,7 @@ module Mapper42(
 	input        clk,         // System clock
 	input        ce,          // M2 ~cpu_clk
 	input        enable,      // Mapper enabled
-	input [31:0] flags,       // Cart flags
+	input [63:0] flags,       // Cart flags
 	input [15:0] prg_ain,     // prg address
 	inout [21:0] prg_aout_b,  // prg address out
 	input        prg_read,    // prg read
@@ -844,7 +844,9 @@ reg [15:0] flags_out = 0;
 
 reg [3:0] prg_bank;
 reg [3:0] chr_bank;
-reg [3:0] prg_sel;
+reg [4:0] prg_sel;
+wire [2:0] last_32k = flags[40:38] - 3'd1; // PRG is 128, 160 or 256KB
+wire ac08 = (mapper == 42) && (flags[40:38] != 3'd4); // Green Beret board, never 128KB
 reg mirroring;
 reg irq_enable;
 reg [14:0] irq_counter;
@@ -856,7 +858,12 @@ if (~enable) begin
 	mirroring <= flags[14];
 	irq_counter <= 0;
 end else if (ce) begin
-	if (prg_write)
+	if (ac08) begin
+		if (prg_write && prg_ain[15:13] == 3'b100)
+			prg_bank <= prg_ain[0] ? prg_din[4:1] : prg_din[3:0];
+		if (prg_write && prg_ain == 16'h4025) // the disk system's own mirroring register
+			mirroring <= prg_din[3];
+	end else if (prg_write)
 		case(mapper)
 			40: case(prg_ain & 16'he000)
 					16'h8000: irq_enable <= 0; 				//irq disable
@@ -904,22 +911,16 @@ always @* begin
 			endcase
 		// Mapper 42
 		// 6000-7FFF: Selectable
-		// 8000-9FFF: bank #0Ch
-		// A000-BFFF: bank #0Dh
-		// C000-DFFF: bank #0Eh
-		// E000-FFFF: bank #0Fh	
-		default: 	case(prg_ain[15:13])
+		// 8000-FFFF: last 32KB
+		default: 	casez(prg_ain[15:13])
 						3'b011: 	prg_sel = prg_bank;                // $6000-$7FFF
-						3'b100: 	prg_sel = 4'hC;
-						3'b101: 	prg_sel = 4'hD;
-						3'b110: 	prg_sel = 4'hE;
-						3'b111: 	prg_sel = 4'hF;
+						3'b1??: 	prg_sel = {last_32k, prg_ain[14:13]};
 						default: prg_sel = 0;
 					endcase
 	endcase
 end
 
-assign prg_aout = {5'b0, prg_sel, prg_ain[12:0]};       // 8kB banks
+assign prg_aout = {4'b0, prg_sel, prg_ain[12:0]};       // 8kB banks
 assign chr_aout = {5'b10_000, chr_bank, chr_ain[12:0]}; // 8kB banks
 
 assign prg_allow = (prg_ain >= 16'h6000) && !prg_write;
@@ -1580,11 +1581,27 @@ reg [7:0] chr_bank3;
 reg [7:0] prgsel;
 reg [7:0] chrsel;
 
+wire mapper193 = (flags[7:0] == 193);
+reg mirror_set, mirroring; // 193: the header decides until the game writes $6004
+
 always @(posedge clk)
 if (~enable) begin
 		prg_bank3 <= 8'hFF;
+		prg_bank0 <= 8'h00;
+		mirror_set <= 0;
 end else if (ce) begin
-	if ((prg_ain[15:8] == 8'h60) && !prg_ain[7:5] && prg_write) begin
+	if (mapper193) begin
+		if ((prg_ain[15:13] == 3'b011) && prg_write) begin
+			case (prg_ain[2:0]) // $6000-$7FFF
+				3'd0: {chr_bank0, chr_bank1} <= {{1'b0, prg_din[7:2], 1'b0}, {1'b0, prg_din[7:2], 1'b1}}; // 4 KB at $0000
+				3'd1: chr_bank2 <= {1'b0, prg_din[7:1]};     // 2 KB at $1000
+				3'd2: chr_bank3 <= {1'b0, prg_din[7:1]};     // 2 KB at $1800
+				3'd3: prg_bank0 <= {4'h0, prg_din[3:0]};     // 8 KB at $8000
+				3'd4: {mirror_set, mirroring} <= {1'b1, !prg_din[0]};
+				default: ;
+			endcase
+		end
+	end else if ((prg_ain[15:8] == 8'h60) && !prg_ain[7:5] && prg_write) begin
 		case (prg_ain[2:0]) // $6000-$6007
 			3'd0: prg_bank0 <= prg_din; // Select 8 KB PRG ROM bank at $8000-$9FFF
 			3'd1: prg_bank1 <= prg_din; // Select 8 KB PRG ROM bank at $A000-$BFFF
@@ -1605,6 +1622,7 @@ always begin
 		2'b10:  prgsel = prg_bank2;
 		2'b11:  prgsel = prg_bank3;
 	endcase
+	if (mapper193 && |prg_ain[14:13]) prgsel = {6'h3F, prg_ain[14:13]}; // last three banks
 
 	case(chr_ain[12:11])
 		2'b00: chrsel = chr_bank0;
@@ -1615,9 +1633,9 @@ always begin
 end
 
 wire [21:0] prg_ram = {9'b11_1100_000, prg_ain[12:0]};
-wire prg_is_ram = (prg_ain[15:11] == 5'b0110_1); // $6800-$6FFF
+wire prg_is_ram = (prg_ain[15:11] == 5'b0110_1) && !mapper193; // $6800-$6FFF
 
-assign vram_a10 = flags[14] ? chr_ain[10] : chr_ain[11];
+assign vram_a10 = (mirror_set ? mirroring : flags[14]) ? chr_ain[10] : chr_ain[11];
 assign vram_ce = chr_ain[13];
 assign prg_aout = prg_is_ram ? prg_ram : {1'b0, prgsel, prg_ain[12:0]};
 assign prg_allow = (prg_ain[15] & ~prg_write) | prg_is_ram;
@@ -1815,11 +1833,12 @@ endmodule
 
 
 // 164 Waixing - Final Fantasy V
+// 178 Waixing, Nanjing, Hengedianzi - San Guo Zhong Lie Zhuan
 module Mapper164(
 	input        clk,         // System clock
 	input        ce,          // M2 ~cpu_clk
 	input        enable,      // Mapper enabled
-	input [31:0] flags,       // Cart flags
+	input [63:0] flags,       // Cart flags
 	input [15:0] prg_ain,     // prg address
 	inout [21:0] prg_aout_b,  // prg address out
 	input        prg_read,    // prg read
@@ -1858,12 +1877,40 @@ wire vram_ce;
 reg [15:0] flags_out = 0;
 
 reg [7:0] prg_bank;
+wire mapper178 = (flags[7:0] == 178);
+
+// 178
+reg [2:0] mode;      // {PRG mode[1:0], horizontal mirroring}
+reg [2:0] inner;     // 16KB bank
+reg [3:0] outer;     // 128KB bank
+reg [1:0] ram_bank;
+wire big_ram = (flags[34:31] >= 4'd9) || (flags[29:26] >= 4'd9); // 32KB
+
+reg [2:0] inner_out;
+always @* begin
+	case (mode[2:1])
+		2'd0: inner_out = {inner[2:1], prg_ain[14]};                   // 32KB
+		2'd1: inner_out = prg_ain[14] ? 3'b111 : inner;                // UNROM
+		2'd2: inner_out = inner;                                       // 16KB mirrored
+		2'd3: inner_out = prg_ain[14] ? {2'b11, inner[0]} : inner;     // UNROM, half of the fixed bank selectable
+	endcase
+end
 
 always @(posedge clk) begin
 	if (~enable) begin
 		prg_bank <= 8'h0F;
+		{mode, inner, outer, ram_bank} <= 0;
 	end else if (ce) begin
-		if (prg_write) begin
+		if (mapper178) begin
+			if (prg_write && prg_ain[15:2] == 14'h1200) begin // $4800-$4803
+				case (prg_ain[1:0])
+					2'd0: mode     <= prg_din[2:0];
+					2'd1: inner    <= prg_din[2:0];
+					2'd2: outer    <= prg_din[3:0];
+					2'd3: ram_bank <= prg_din[1:0];
+				endcase
+			end
+		end else if (prg_write) begin
 			case (prg_ain & 16'h7300)
 				'h5000: prg_bank[3:0] <= prg_din[3:0];
 				'h5100: prg_bank[7:4] <= prg_din[3:0];
@@ -1873,14 +1920,16 @@ always @(posedge clk) begin
 end
 
 wire prg_is_ram = prg_ain >= 'h6000 && prg_ain < 'h8000;
-wire [21:0] prg_ram = {9'b11_1100_000, prg_ain[12:0]};
+wire [21:0] prg_ram = {7'b11_1100_0, (mapper178 && big_ram) ? ram_bank : 2'b00, prg_ain[12:0]};
 
-assign prg_aout = prg_is_ram ? prg_ram : {prg_bank[5:0], prg_ain[14:0]};
+assign prg_aout = prg_is_ram ? prg_ram :
+                  mapper178  ? {1'b0, outer, inner_out, prg_ain[13:0]} :
+                               {prg_bank[5:0], prg_ain[14:0]};
 assign prg_allow = prg_ain[15] && !prg_write || prg_is_ram;
 assign chr_allow = flags[15];
 assign chr_aout = {9'b10_0000_000, chr_ain[12:0]};
 assign vram_ce = chr_ain[13];
-assign vram_a10 = flags[14] ? chr_ain[10] : chr_ain[11];
+assign vram_a10 = (mapper178 ? !mode[0] : flags[14]) ? chr_ain[10] : chr_ain[11];
 
 endmodule
 
@@ -2183,10 +2232,13 @@ endmodule
 
 // #200 - 36-in-1 multicart (address latch based)
 // #212 - BMC Super HiK 100-in-1 / pirate multicart (address latch based)
+// #58, 59, 60, 61, 213, 221, 226, 229 - more multicarts of the same kind
 module Mapper200(
 	input        clk,         // System clock
 	input        ce,          // M2 ~cpu_clk
 	input        enable,      // Mapper enabled
+	input        reset,       // power-on reset
+	input        m2_stopped,  // the CPU is held in reset
 	input [31:0] flags,       // Cart flags
 	input [15:0] prg_ain,     // prg address
 	inout [21:0] prg_aout_b,  // prg address out
@@ -2208,7 +2260,7 @@ module Mapper200(
 );
 
 assign prg_aout_b   = enable ? prg_aout : 22'hZ;
-assign prg_dout_b   = enable ? 8'hFF : 8'hZ;
+assign prg_dout_b   = enable ? {prg_ain[15:10], 2'b00} : 8'hZ; // 59 reads its jumpers on D0-D1, none fitted; the rest is open bus
 assign prg_allow_b  = enable ? prg_allow : 1'hZ;
 assign chr_aout_b   = enable ? chr_aout : 22'hZ;
 assign chr_allow_b  = enable ? chr_allow : 1'hZ;
@@ -2223,53 +2275,108 @@ wire prg_allow;
 wire chr_allow;
 wire vram_a10;
 wire vram_ce;
-wire [15:0] flags_out = 0;
+wire [15:0] flags_out = {14'h0, jumper_read, 1'b0};
 
+wire mapper58  = (flags[7:0] == 58) || (flags[7:0] == 213);
+wire mapper60  = (flags[7:0] == 60) && (flags[10:8] <= 3'd2); // four 16KB games, reset picks the next
+wire mapper59  = (flags[7:0] == 59) || ((flags[7:0] == 60) && !mapper60); // larger dumps marked 60 are really 59
+wire mapper61  = (flags[7:0] == 61);
 wire mapper212 = (flags[7:0] == 212);
+wire mapper221 = (flags[7:0] == 221);
+wire mapper226 = (flags[7:0] == 226);
+wire mapper229 = (flags[7:0] == 229);
 
-// Address latch - directly from the bus address during writes to $8000-$FFFF
-// A~[1... .... .... bBBB]
-// BBB = PRG A16..A14 and CHR A15..A13 (bits 2:0)
-// b = PRG A17, CHR A16, and mirroring (bit 3): 0=vertical, 1=horizontal
-reg [4:0] bank;
+// Most of these boards latch the address of a write to $8000-$FFFF. The exceptions:
+//   60  counts resets
+//   221 has a second latch at $C000-$FFFF
+//   226 latches data, at even and odd addresses
+reg [14:0] latch;
+reg [3:0] inner;    // 221
+reg [1:0] game;     // 60
+reg old_stopped;
+wire locked = mapper59 && latch[9];
 
 always @(posedge clk) begin
-	if (~enable) begin
-		bank <= 5'b0;
-	end else if (ce && prg_write && prg_ain[15]) begin
-		bank <= {prg_ain[14], prg_ain[3:0]};
+	old_stopped <= m2_stopped;
+	if (~enable | reset) begin
+		latch <= 0;
+		inner <= 0;
+		game <= 0;
+	end else if (m2_stopped) begin
+		if (~old_stopped) game <= game + 1'd1;
+		if (mapper59 || mapper226) latch <= 0;
+	end else if (ce && prg_write && prg_ain[15] && !locked) begin
+		if (mapper226)
+			if (prg_ain[0]) latch[9:8] <= prg_din[1:0];
+			else            latch[7:0] <= prg_din;
+		else if (mapper221 && prg_ain[14])
+			inner <= prg_ain[3:0];
+		else
+			latch <= prg_ain[14:0];
 	end
 end
 
-reg [3:0] prg_bank;
+reg [6:0] prg_bank;    // 16KB
+reg [4:0] chr_bank;    // 8KB
+reg mirroring;         // 1 = horizontal
+wire a14 = prg_ain[14];
 always @* begin
+	// 200: bank and mirroring share bit 3
+	prg_bank = {3'b0, latch[3:0]};
+	chr_bank = {1'b0, latch[3:0]};
+	mirroring = latch[3];
+
 	if (mapper212) begin
-		if (bank[4]) begin
-			// bit 14 = 1: 32KB mode, BB selects a 32KB bank, prg_ain[14] picks the half
-			prg_bank = {bank[2:1], prg_ain[14]};
-		end else begin
-			// bit 14 = 0: 16KB mode, BBb mirrored across $8000-$FFFF
-			prg_bank = {1'b0, bank[2:0]};
-		end
-	end else begin
-		// Mapper 200: 4-bit bank, NROM-128 mirror
-		prg_bank = bank[3:0];
+		prg_bank = latch[14] ? {4'b0, latch[2:1], a14} : {4'b0, latch[2:0]};
+		chr_bank = {2'b0, latch[2:0]};
+	end
+	if (mapper58) begin
+		prg_bank = {4'b0, latch[2:1], latch[6] ? latch[0] : a14};
+		chr_bank = {2'b0, latch[5:3]};
+		mirroring = latch[7];
+	end
+	if (mapper59) begin
+		prg_bank = {4'b0, latch[6:5], latch[7] ? latch[4] : a14};
+		chr_bank = {2'b0, latch[2:0]};
+	end
+	if (mapper60) begin
+		prg_bank = {5'b0, game};
+		chr_bank = {3'b0, game};
+		mirroring = !flags[14];
+	end
+	if (mapper61) begin
+		prg_bank = {2'b0, latch[3:0], latch[4] ? latch[5] : a14};
+		chr_bank = (flags[24:21] == 1) ? {latch[11:8], latch[6]} : {1'b0, latch[11:8]};
+		mirroring = latch[7];
+	end
+	if (mapper221) begin
+		chr_bank = 0;
+		mirroring = latch[0];
+		prg_bank[6:3] = {latch[9], latch[7:5]};
+		if (!latch[1])     prg_bank[2:0] = inner[2:0] | latch[4:2];                 // 16KB mirrored
+		else if (latch[8]) prg_bank[2:0] = (a14 ? 3'd7 : inner[2:0]) | latch[4:2];  // UNROM
+		else               prg_bank[2:0] = {inner[2:1] | latch[4:3], a14 | latch[2]}; // 32KB
+	end
+	if (mapper226) begin
+		prg_bank = {latch[8], latch[7], latch[4:1], latch[5] ? latch[0] : a14};
+		chr_bank = 0;
+		mirroring = !latch[6];
+	end
+	if (mapper229) begin
+		prg_bank = (latch[4:1] == 0) ? {6'b0, a14} : {2'b0, latch[4:0]};
+		chr_bank = latch[4:0];
+		mirroring = latch[5];
 	end
 end
 
-assign prg_aout  = {4'b00_00, prg_bank, prg_ain[13:0]};
-assign prg_allow = prg_ain[15] && !prg_write;
-
-// CHR: 8KB bank
-//   Mapper 200: 4-bit bank (up to 128KB)
-//   Mapper 212: 3-bit bank (up to 64KB)
-wire [3:0] chr_bank = mapper212 ? {1'b0, bank[2:0]} : bank[3:0];
-assign chr_aout  = {5'b10_000, chr_bank, chr_ain[12:0]};
-assign chr_allow = flags[15];
-
-// Mirroring: bit 3 controls H/V
+wire chr_protect = (mapper221 && inner[3]) || (mapper226 && latch[9]);
+wire jumper_read = mapper59 && latch[8] && prg_ain[15] && prg_read;
+assign prg_aout  = {1'b0, prg_bank, prg_ain[13:0]};
+assign prg_allow = prg_ain[15] && !prg_write && !jumper_read;
+assign chr_aout  = {4'b10_00, chr_bank, chr_ain[12:0]};
+assign chr_allow = flags[15] && !chr_protect;
 assign vram_ce = chr_ain[13];
-assign vram_a10 = bank[3] ? chr_ain[11] : chr_ain[10]; // 1=horizontal, 0=vertical
+assign vram_a10 = mirroring ? chr_ain[11] : chr_ain[10];
 
 endmodule
 
@@ -2528,10 +2635,14 @@ wire [15:0] flags_out = { 16'd0 };
 //   S = PRG Size
 //   m = Menu list
 reg [10:0] bank_reg;
-wire menu = bank_reg[10];
+// 242 is the same latch for up to 640KB: m moves to bit 8, and bit 10 clear picks the 128KB
+// menu chip that follows the 512KB one on carts that have it.
+wire mapper242 = (flags[7:0] == 242);
+wire menu_chip = mapper242 && (flags[10:8] == 3'd6) && !bank_reg[10];
+wire menu = mapper242 ? bank_reg[8] : bank_reg[10];
 wire last_bank = bank_reg[9];
 wire prg_mode = bank_reg[7];
-wire [5:0] prg_bank_t = { bank_reg[8], bank_reg[6:2] };
+wire [5:0] prg_bank_t = mapper242 ? {menu_chip, menu_chip ? 2'b00 : bank_reg[6:5], bank_reg[4:2]} : {bank_reg[8], bank_reg[6:2]};
 wire mirroring = bank_reg[1];
 wire prg_size = bank_reg[0];
 
@@ -2575,9 +2686,11 @@ end
 // "When the 'm' bit is set, one of the 74157s replaces
 //  the 4 LSbits of the CPU's address bus with a fixed constant"
 wire [3:0] prg_a3_0 = menu ? submapper : prg_ain[3:0];
+wire prg_a4 = prg_ain[4] & ~(menu & mapper242); // 242 replaces five lines
 
-assign prg_aout = {2'b00, prg_bank, prg_ain[13:4], prg_a3_0};
-assign prg_allow = prg_ain[15] && !prg_write;
+wire prg_is_ram = mapper242 && battery && (prg_ain[15:13] == 3'b011);
+assign prg_aout = prg_is_ram ? {9'b11_1100_000, prg_ain[12:0]} : {2'b00, prg_bank, prg_ain[13:5], prg_a4, prg_a3_0};
+assign prg_allow = prg_ain[15] && !prg_write || prg_is_ram;
 assign chr_allow = flags[15] & chr_ram_wr_en;
 assign chr_aout = {9'b10_0000_000, chr_ain[12:0]};
 assign vram_ce = chr_ain[13];
@@ -2732,6 +2845,8 @@ always @(posedge clk) begin
 	end else if (ce) begin
 		if ((prg_ain[15:4]==12'h5FF) && prg_write)
 			nsf_reg[prg_ain[3:0]] <= prg_din;
+		if ((prg_ain[15:12]==4'h5) && !IsNSF && prg_write) // INL-ROM ignores A3-A11
+			nsf_reg[{1'b1, prg_ain[2:0]}] <= prg_din;
 		if ((prg_ain==16'h5FF2) && prg_write)
 			nsf_reg[2] <= 8'h00;
 		if ((prg_ain==16'h5205) && prg_write)

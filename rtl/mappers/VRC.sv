@@ -319,7 +319,9 @@ reg [8:0] chr_tmp;
 reg prg_invert;
 wire mapper21 = (flags[7:0] == 21);
 wire mapper22 = (flags[7:0] == 22);
-wire mapper23 = (flags[7:0] == 23 | flags[7:0] == 27);
+wire mapper252 = (flags[7:0] == 252); // Waixing: CHR banks 6 and 7 are RAM
+wire mapper253 = (flags[7:0] == 253); // Waixing: CHR banks 4 and 5 are RAM
+wire mapper23 = (flags[7:0] == 23 | flags[7:0] == 27) || mapper252 || mapper253;
 //wire mapper25 = (flags[7:0] == 25); //default
 wire mapperVRC4 = (flags[7:0] != 22) && (flags[24:21] != 3);
 wire [1:0] registers = {mapper21 ?  {(prg_ain[7]|prg_ain[2]),(prg_ain[6]|prg_ain[1])} :
@@ -436,8 +438,10 @@ wire prg_is_ram = (prg_ain[15:13] == 3'b011);//prg_ain >= 'h6000 && prg_ain < 'h
 assign prg_aout[21:13] = prg_is_ram ? prg_ram : prg_aout_tmp;
 assign prg_aout[12:0] = prg_ain[12:0];
 assign prg_allow = (prg_ain[15] && !prg_write) || prg_is_ram;
-assign chr_allow = flags[15];
-assign chr_aout = {3'b10_0, vram_ce ? {5'b00000, chr_ain[13:10]} : mapper22 ? {1'b0, chr_tmp[8:1]} : chr_tmp, chr_ain[9:0]};
+wire chr_ram_cs = (mapper252 && chr_tmp[8:1] == 8'd3) || (mapper253 && chr_tmp[8:1] == 8'd2);
+assign chr_allow = (mapper252 || mapper253) ? chr_ram_cs : flags[15];
+assign chr_aout = chr_ram_cs && !vram_ce ? {11'b11_1111_1111_1, chr_tmp[0], chr_ain[9:0]} :
+                  {3'b10_0, vram_ce ? {5'b00000, chr_ain[13:10]} : mapper22 ? {1'b0, chr_tmp[8:1]} : chr_tmp, chr_ain[9:0]};
 
 wire irqll = {prg_ain[15:12],registers[1:0]}==6'b1111_00; // 0xF000
 wire irqlh = {prg_ain[15:12],registers[1:0]}==6'b1111_01; // 0xF001

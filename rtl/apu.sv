@@ -197,7 +197,8 @@ module SquareChan (
 	assign subunit_write = (Addr == 0 || Addr == 3) & write;
 	assign IsNonZero = lc;
 
-	assign ValidFreq = (MMC5 && allow_us) || ((|Period[10:3]) && (SweepNegate || ~NewSweepPeriod[11]));
+	// The MMC5 has no sweep unit, so nothing mutes its low notes.
+	assign ValidFreq = (MMC5 && allow_us) || ((|Period[10:3]) && (MMC5 || SweepNegate || ~NewSweepPeriod[11]));
 	assign Gate = lc & ValidFreq & DutyEnabledUsed;
 	assign Sample = ((MMC5 ? Gate : OutGate) | lock) ? Envelope : 4'd0;
 	assign DoSweep = LenCtr_Clock && SweepDivider == 0 && SweepEnable && SweepShift != 0 && ValidFreq && lc;

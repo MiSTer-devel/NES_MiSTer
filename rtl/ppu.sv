@@ -67,7 +67,8 @@ assign SS_vram_BACK[33:31] = vram_x;
 assign SS_vram_BACK[   34] = ppu_address_latch;
 assign SS_vram_BACK[52:51] = {copy_second, copy_pend};
 assign SS_vram_BACK[   55] = copy_h_ok;
-assign SS_vram_BACK[63:56] = 8'b0; // free to be used
+assign SS_vram_BACK[58:56] = {nt_d, nt_load};
+assign SS_vram_BACK[63:59] = 5'b0; // free to be used
 
 wire write_2006b = copy_due;
 
@@ -90,6 +91,7 @@ always @(posedge clk) begin
 		ppu_address_latch <= SS_vram[   34]; //0;
 		{copy_second, copy_pend} <= SS_vram[52:51];
 		copy_h_ok        <= SS_vram[   55];
+		{nt_d, nt_load}  <= SS_vram[58:56];
 	end else if (ce) begin
 		if (cycle == 255)
 			copy_h_ok <= is_rendering;
@@ -785,8 +787,8 @@ assign SS_OAMEVAL_BACK[58:56] = (oam_state == STATE_IDLE)  ? 3'd0 :
 	(oam_state == STATE_EVAL)  ? 3'd2 :
 	(oam_state == STATE_FETCH) ? 3'd3 :
 	3'd4;
-assign SS_OAMEVAL_BACK[37:31] = '0; // free to be used
-assign SS_OAMEVAL_BACK[63:59] = 5'b0; // free to be used
+assign SS_OAMEVAL_BACK[34:31] = '0; // free to be used
+assign {SS_OAMEVAL_BACK[63:59], SS_OAMEVAL_BACK[37:35]} = refill_addr;
 
 wire oam_wr_enabled = ~oam_secondary_ovr && ~is_pre_render;
 
@@ -815,6 +817,7 @@ if (reset) begin
 	ex_ovr           <= SS_OAMEVAL[   41]; //0;
 	oam_addr_ex      <= SS_OAMEVAL[47:42]; //0;
 	oam_addr         <= SS_OAMEVAL[55:48]; //0;
+	refill_addr      <= {SS_OAMEVAL[63:59], SS_OAMEVAL[37:35]};
 	case (SS_OAMEVAL[58:56])
 		0: oam_state <= STATE_IDLE;
 		1: oam_state <= STATE_CLEAR;
@@ -1572,7 +1575,9 @@ wire [2:0] ppu_ain;
 wire sel = ~cs_n;
 reg  acc_done;
 always @(posedge clk)
-	if (mclk_ce)
+	if (ss_load)
+		acc_done <= SS_PPU_ACC[28];
+	else if (mclk_ce)
 		acc_done <= sel & (acc_done | ce);
 
 wire access = sel & ~acc_done;
@@ -1586,7 +1591,11 @@ localparam       REND_DLY = 2;
 reg  [2:0] wr_ain;
 reg        wr_seen, sel_d;
 always @(posedge clk)
-	if (mclk_ce) begin
+	if (ss_load) begin
+		wr_ain  <= SS_PPU_ACC[8:6];
+		wr_seen <= SS_PPU_ACC[26];
+		sel_d   <= SS_PPU_ACC[27];
+	end else if (mclk_ce) begin
 		sel_d   <= sel;
 		if (sel) begin
 			wr_seen <= ~rw;
@@ -1602,7 +1611,10 @@ wire rd_end    = sel_d & ~sel & ~wr_seen;
 reg  [2:0] wr_after;
 reg  [2:0] rd_after;
 always @(posedge clk)
-	if (mclk_ce) begin
+	if (ss_load) begin
+		rd_after <= SS_PPU_ACC[2:0];
+		wr_after <= SS_PPU_ACC[5:3];
+	end else if (mclk_ce) begin
 		wr_after <= {wr_after[1:0], wr_end};
 		rd_after <= {rd_after[1:0], rd_end};
 	end
@@ -1611,7 +1623,11 @@ always @(posedge clk)
 reg  [7:0] wr_data;
 reg        wr_pend, rd_pend;
 always @(posedge clk)
-	if (mclk_ce) begin
+	if (ss_load) begin
+		wr_data <= SS_PPU_ACC[16:9];
+		wr_pend <= SS_PPU_ACC[17];
+		rd_pend <= SS_PPU_ACC[18];
+	end else if (mclk_ce) begin
 		if (sel)
 			wr_data <= din;
 		wr_pend <= (wr_pend | wr_end) & ~ce;
@@ -1626,7 +1642,10 @@ wire wr_at_ce = wr_pend | wr_end;
 reg  wr_skip, wr_pend2;
 wire wr_late = wr_end & (div >= 3'd2);
 always @(posedge clk)
-	if (mclk_ce) begin
+	if (ss_load) begin
+		wr_skip  <= SS_PPU_ACC[19];
+		wr_pend2 <= SS_PPU_ACC[20];
+	end else if (mclk_ce) begin
 		wr_skip  <= (wr_skip | wr_late) & ~ce;
 		wr_pend2 <= ce ? (wr_skip | wr_late) : (wr_pend2 | (wr_end & ~wr_late));
 	end
@@ -1644,7 +1663,9 @@ wire       rd_late = rd_end | rd_after[0] | (pal_system & rd_after[1]);
 wire       rd_open = (sel & rw & (ppu_ain == 3'd4 || ppu_ain == 3'd2)) | rd_late;
 assign dout_oe = (sel & rw) | rd_late;
 always @(posedge clk)
-	if (ce)
+	if (ss_load)
+		oam_rd <= SS_PPU_ACC[38:31];
+	else if (ce)
 		oam_rd <= oam_bus;
 
 // /RES restarts the divider at its release.
@@ -1663,9 +1684,9 @@ end
 wire [7:0] ppu_status_data;
 
 // Savestates
-localparam SAVESTATE_MODULES    = 6;
+localparam SAVESTATE_MODULES    = 7;
 wire [63:0] SaveStateBus_wired_or[0:SAVESTATE_MODULES-1];
-assign SaveStateBus_Dout = SaveStateBus_wired_or[0] | SaveStateBus_wired_or[1] | SaveStateBus_wired_or[2] | SaveStateBus_wired_or[3] | SaveStateBus_wired_or[4] | SaveStateBus_wired_or[5];
+assign SaveStateBus_Dout = SaveStateBus_wired_or[0] | SaveStateBus_wired_or[1] | SaveStateBus_wired_or[2] | SaveStateBus_wired_or[3] | SaveStateBus_wired_or[4] | SaveStateBus_wired_or[5] | SaveStateBus_wired_or[6];
 
 wire [63:0] SS_PPU;
 wire [63:0] SS_PPU_BACK;
@@ -1673,6 +1694,32 @@ wire [63:0] SS_PPU_DECAY;
 wire [63:0] SS_PPU_DECAY_BACK;
 eReg_SavestateV #(SSREG_INDEX_PPU_1, SSREG_DEFAULT_PPU_1) iREG_SAVESTATE_PPU       (clk, SaveStateBus_Din, SaveStateBus_Adr, SaveStateBus_wren, SaveStateBus_rst, SaveStateBus_wired_or[0], SS_PPU_BACK,       SS_PPU);
 eReg_SavestateV #(SSREG_INDEX_PPU_2, SSREG_DEFAULT_PPU_2) iREG_SAVESTATE_PPU_DECAY (clk, SaveStateBus_Din, SaveStateBus_Adr, SaveStateBus_wren, SaveStateBus_rst, SaveStateBus_wired_or[1], SS_PPU_DECAY_BACK, SS_PPU_DECAY);
+
+// A pause can land inside a register access, or just after /CS rises, before the PPU has acted on
+// it. Without these a load would drop that access, or finish one left over from before the load.
+wire [63:0] SS_PPU_ACC;
+wire [63:0] SS_PPU_ACC_BACK;
+eReg_SavestateV #(SSREG_INDEX_PPU_3, SSREG_DEFAULT_PPU_3) iREG_SAVESTATE_PPU_ACC   (clk, SaveStateBus_Din, SaveStateBus_Adr, SaveStateBus_wren, SaveStateBus_rst, SaveStateBus_wired_or[6], SS_PPU_ACC_BACK,   SS_PPU_ACC);
+assign SS_PPU_ACC_BACK[ 2: 0] = rd_after;
+assign SS_PPU_ACC_BACK[ 5: 3] = wr_after;
+assign SS_PPU_ACC_BACK[ 8: 6] = wr_ain;
+assign SS_PPU_ACC_BACK[16: 9] = wr_data;
+assign SS_PPU_ACC_BACK[   17] = wr_pend;
+assign SS_PPU_ACC_BACK[   18] = rd_pend;
+assign SS_PPU_ACC_BACK[   19] = wr_skip;
+assign SS_PPU_ACC_BACK[   20] = wr_pend2;
+assign SS_PPU_ACC_BACK[22:21] = w4_dot;
+assign SS_PPU_ACC_BACK[   23] = w4_lost;
+assign SS_PPU_ACC_BACK[   24] = w7_lost;
+assign SS_PPU_ACC_BACK[   25] = w7_garble;
+assign SS_PPU_ACC_BACK[   26] = wr_seen;
+assign SS_PPU_ACC_BACK[   27] = sel_d;
+assign SS_PPU_ACC_BACK[   28] = acc_done;
+assign SS_PPU_ACC_BACK[   29] = vbl_dot1;
+assign SS_PPU_ACC_BACK[   30] = vbl_rd_buf;
+assign SS_PPU_ACC_BACK[38:31] = oam_rd;
+assign SS_PPU_ACC_BACK[46:39] = vram_pins;
+assign SS_PPU_ACC_BACK[63:47] = 17'b0; // free to be used
 
 // wire cs_w = !RWn && cs;
 // wire cs_r = RWn && cs;
@@ -1910,7 +1957,10 @@ wire       w4_start = sel & ~sel_d & ~rw & (ppu_ain == 3'd4);
 reg  [1:0] w4_dot;
 reg        w4_lost;
 always @(posedge clk)
-	if (mclk_ce) begin
+	if (ss_load) begin
+		w4_dot  <= SS_PPU_ACC[22:21];
+		w4_lost <= SS_PPU_ACC[23];
+	end else if (mclk_ce) begin
 		if (ce)
 			w4_dot <= {w4_dot[0], wr_dot && wr_ain == 3'd4 && ~w4_lost && ~pal_or_dendy};
 		if (w4_start)
@@ -2212,6 +2262,7 @@ always @(posedge clk) begin
 	if (SaveStateBus_load) begin
 		vram_latch        <= SS_PPU[21:14];
 		vram_a_byte       <= SS_PPU[57:50];
+		vram_pins         <= SS_PPU_ACC[46:39];
 	end else if (ce) begin
 		// If it so happens that ALE and vram_r are both asserted at the same time due to a poorly
 		// timed 2007 read, the ppu data bus will not be driven by the PPU and instead driven
@@ -2282,7 +2333,10 @@ reg [4:0] write_2007_delayed;
 wire w7_start = sel & ~sel_d & ~rw & (ppu_ain == 3'd7);
 reg  w7_lost, w7_garble;
 always @(posedge clk)
-	if (mclk_ce) begin
+	if (ss_load) begin
+		w7_lost   <= SS_PPU_ACC[24];
+		w7_garble <= SS_PPU_ACC[25];
+	end else if (mclk_ce) begin
 		if (w7_start)
 			w7_lost <= (write_2007_delayed[0] && div >= 3'd2) || (write_2007_delayed[1] && div == 3'd1);
 		else if (wr_dot && ce)
@@ -2340,10 +2394,15 @@ wire clr2002 = rd2002 | (((rd_end & ~dendy_system) | (pal_system & rd_after[0]))
 wire rd2002_late = rd_late & (wr_ain == 3'd2);
 wire vbl_set = vbl_dot1 & (div <= 3'd2);
 always @(posedge clk) begin
-	if (ce)
-		vbl_dot1 <= entering_vblank;
-	if (mclk_ce && (~rd2002 | ~sel_d) && ~rd2002_late)
-		vbl_rd_buf <= nmi_occured | vbl_set;
+	if (ss_load) begin
+		vbl_dot1   <= SS_PPU_ACC[29];
+		vbl_rd_buf <= SS_PPU_ACC[30];
+	end else begin
+		if (ce)
+			vbl_dot1 <= entering_vblank;
+		if (mclk_ce && (~rd2002 | ~sel_d) && ~rd2002_late)
+			vbl_rd_buf <= nmi_occured | vbl_set;
+	end
 end
 
 vs_ppu_register_decode vs_register_decode

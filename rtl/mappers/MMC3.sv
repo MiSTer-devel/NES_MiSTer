@@ -307,7 +307,8 @@ assign SaveStateBus_Dout = enable ? SaveStateBus_Dout_active : 64'h0000000000000
 
 endmodule
 
-// This mapper also handles mapper 33,47,48,74,76,80,82,88,95,118,119,154,191,192,194,195,206 and 207.
+// This mapper also handles mapper 33,37,44,45,47,48,52,74,76,80,82,88,95,112,118,119,154,189,191,192,
+// 194,195,196,198,199,205,206,207,208,245,250,268,513 and 552.
 // The line commented with Warning 10027 throws a synthesis warning that is suppressed
 // altera message_off 10027
 module MMC3 (
@@ -315,7 +316,7 @@ module MMC3 (
 	input        ce,          // M2 ~cpu_clk
 	input        ce_data,     // write data reaches the chip
 	input        enable,      // Mapper enabled
-	input [31:0] flags,       // Cart flags
+	input [63:0] flags,       // Cart flags
 	input [15:0] prg_ain,     // prg address
 	inout [21:0] prg_aout_b,  // prg address out
 	input        prg_read,    // prg read
@@ -380,6 +381,7 @@ reg chr_bank_0_0, chr_bank_1_0;    // Keep extra bit
 reg [7:0] chr_bank_2, chr_bank_3, chr_bank_4, chr_bank_5;
 reg [7:0] prg_bank_0, prg_bank_1, prg_bank_2;  // Selected PRG banks
 reg last_a12;
+wire irq_a12 = chr_ain_o[12] & ~mapper245; // 245 grounds the chip's A12, so it never counts
 wire prg_is_ram;
 reg [6:0] irq_reg;
 // The A12 pad and the chip's counter path put /IRQ about two halves after the RTL's edge sample.
@@ -390,6 +392,7 @@ reg [7:0] m268_reg [5:0];
 reg [7:0] m45_reg [3:0];  // Mapper 45 outer bank registers
 reg [2:0] m45_index;      // Mapper 45 register index (0-3, wraps)
 wire m45_locked = m45_reg[3][6]; // Mapper 45 lock bit (D6, per Nintendulator)
+reg [2:0] m44_block;      // Mapper 44 outer bank
 reg [7:0] m52_reg;        // Mapper 52 outer bank register
 wire m52_locked = m52_reg[7]; // Mapper 52 lock bit (D7)
 
@@ -409,7 +412,8 @@ wire mapper88 =  (flags[7:0] == 88);    // NAMCOT-3433
 wire mapper154 = (flags[7:0] == 154);   // NAMCOT-3453
 wire mapper76 =  (flags[7:0] == 76);    // NAMCOT-3446
 wire mapper80 =  (flags[7:0] == 80);    // Taito's X1-005
-wire mapper82 =  (flags[7:0] == 82);    // Taito's X1-017
+wire mapper552 = ({flags[18:17],flags[7:0]} == 552); // Taito's X1-017, PRG bank bits in the chip's own order
+wire mapper82 =  (flags[7:0] == 82) || mapper552;    // Taito's X1-017
 wire mapper207 = (flags[7:0] == 207);   // Taito's X1-017
 wire mapper74 =  (flags[7:0] == 74);    // Has 2KB CHR RAM
 wire mapper191 = (flags[7:0] == 191);   // Has 2KB CHR RAM
@@ -418,6 +422,12 @@ wire mapper194 = (flags[7:0] == 194);   // Has 2KB CHR RAM
 wire mapper195 = (flags[7:0] == 195);   // Has 4KB CHR RAM
 wire mapper196 = (flags[7:0] == 196);   // PRG A0 line switcheroo
 wire mapper189 = (flags[7:0] == 189);		// Mapper 189 is a multicart
+wire mapper44 =  (flags[7:0] == 44);    // Super Big 7-in-1, outer bank in $A001
+wire mapper198 = (flags[7:0] == 198);   // 640KB PRG in two chips, 4KB RAM at $5000
+wire mapper199 = (flags[7:0] == 199);   // Waixing FS309, 4KB RAM at $5000
+wire mapper245 = (flags[7:0] == 245);   // Waixing F003, CHR A11 drives PRG A19
+wire mapper250 = (flags[7:0] == 250);   // Nitra, registers take the address instead of the data
+wire mapper513 = ({flags[18:17],flags[7:0]} == 513); // Sachen 9602B, CHR A16-A17 drive PRG A19-A20
 wire mapper205 = (flags[7:0] == 205);		// Mapper 47 is a multicart similar to mapper 37
 wire mapper208 = (flags[7:0] == 208);		// Mapper 208 is a multicart similar to mapper 189 with copy protection. It has no RAM.
 wire MMC6 = ((flags[7:0] == 4) && (flags[24:21] == 1)); // mapper 4, submapper 1 = MMC6
@@ -447,12 +457,16 @@ wire irq_support = !DxROM && !mapper33 && !mapper95 && !mapper88 && !mapper154 &
 	&& !mapper80 && !mapper82 && !mapper207 && !mapper112; //82,207 not needed
 wire prg_invert_support = (irq_support && !mapper48);
 wire chr_invert_support = (irq_support && !mapper48) || mapper82;
+// Mapper 82 dumps have their banks shuffled to match a misread bit order.
+wire [5:0] x1017_prg_bank = mapper552 ? {prg_din[0], prg_din[1], prg_din[2], prg_din[3], prg_din[4], prg_din[5]} : prg_din[7:2];
 wire regs_7e = mapper80 || mapper82 || mapper207;
 wire internal_128 = mapper80 || mapper207;
-wire prg_reg_odd = (~mapper196) ? prg_ain[0] : ( |prg_ain[3:2] | (prg_ain[1] & ~prg_ain[14]) );
+wire [7:0] reg_din = mapper250 ? prg_ain[7:0] : prg_din;
+wire prg_reg_odd = mapper250 ? prg_ain[10] : (~mapper196) ? prg_ain[0] : ( |prg_ain[3:2] | (prg_ain[1] & ~prg_ain[14]) );
 wire [3:0] prota = (m268_reg[4][6] ^ m268_reg[4][3]) ? {m268_reg[4][1:0],m268_reg[4][4],m268_reg[4][7]} : 4'hF; // m208 4'hF = 0x59
 wire [3:0] prot = (m268_reg[4][3]) ? ~prota : prota;
-wire no_prot = mapper112;
+wire dxrom_ram = DxROM && (|flags[29:26] || |flags[34:31]); // Magical Puzzle Popils has cart RAM
+wire no_prot = mapper112 || dxrom_ram;
 
 always @(posedge clk)
 if (~enable) begin
@@ -476,6 +490,7 @@ if (~enable) begin
 	{m268_reg[0],m268_reg[1],m268_reg[2],m268_reg[3],m268_reg[4],m268_reg[5]} <= 0;
 	{m45_reg[0],m45_reg[1],m45_reg[2],m45_reg[3]} <= {8'h00, 8'h00, 8'h0F, 8'h00}; // reg[2]=0x0F per NRS
 	m45_index <= 0;
+	m44_block <= 0;
 	m52_reg <= 0;
 end else if (SaveStateBus_load) begin
 	irq_reg            <= SS_MAP1[ 6: 0];
@@ -516,6 +531,13 @@ end else if (SaveStateBus_load) begin
 	m268_reg[3]        <= SS_MAP3[31:24];
 	m268_reg[4]        <= SS_MAP3[39:32];
 	m268_reg[5]        <= SS_MAP3[47:40];
+	m44_block          <= SS_MAP3[52:50];
+	m45_reg[0]         <= SS_MAP4[ 7: 0];
+	m45_reg[1]         <= SS_MAP4[15: 8];
+	m45_reg[2]         <= SS_MAP4[23:16];
+	m45_reg[3]         <= SS_MAP4[31:24];
+	m45_index          <= SS_MAP4[34:32];
+	m52_reg            <= SS_MAP4[42:35];
 	chr_bank_0_0       <= SS_MAP1[   48];
 	chr_bank_1_0       <= SS_MAP1[   49];
 end else begin
@@ -524,12 +546,12 @@ end else begin
 	if (ce_data && !regs_7e && prg_write && prg_ain[15] && !mapper33 && !mapper48 && !mapper112
 			&& {prg_ain[14:13], prg_reg_odd} == 3'b00_1) begin
 		case (bank_select)
-			0: {chr_bank_0,chr_bank_0_0} <= {1'b0,prg_din};
-			1: {chr_bank_1,chr_bank_1_0} <= {1'b0,prg_din};
-			2: chr_bank_2 <= prg_din;
-			3: chr_bank_3 <= prg_din;
-			4: chr_bank_4 <= prg_din;
-			5: chr_bank_5 <= prg_din;
+			0: {chr_bank_0,chr_bank_0_0} <= {1'b0,reg_din};
+			1: {chr_bank_1,chr_bank_1_0} <= {1'b0,reg_din};
+			2: chr_bank_2 <= reg_din;
+			3: chr_bank_3 <= reg_din;
+			4: chr_bank_4 <= reg_din;
+			5: chr_bank_5 <= reg_din;
 			default: ;
 		endcase
 	end
@@ -537,22 +559,25 @@ end else begin
 		if (!regs_7e && prg_write && prg_ain[15]) begin
 			if (!mapper33 && !mapper48 && !mapper112) begin
 				casez({prg_ain[14:13], prg_reg_odd})
-					3'b00_0: {chr_a12_invert, prg_rom_bank_mode, ram6_enabled, bank_select} <= {prg_din[7:5], prg_din[2:0]}; // Bank select ($8000-$9FFE, even)
+					3'b00_0: {chr_a12_invert, prg_rom_bank_mode, ram6_enabled, bank_select} <= {reg_din[7:5], reg_din[2:0]}; // Bank select ($8000-$9FFE, even)
 					3'b00_1: begin // Bank data ($8001-$9FFF, odd)
 						case (bank_select)
-							0: {chr_bank_0,chr_bank_0_0} <= {1'b0,prg_din};  // Select 2 KB CHR bank at PPU $0000-$07FF (or $1000-$17FF);
-							1: {chr_bank_1,chr_bank_1_0} <= {1'b0,prg_din};  // Select 2 KB CHR bank at PPU $0800-$0FFF (or $1800-$1FFF);
-							2: chr_bank_2 <= prg_din;       // Select 1 KB CHR bank at PPU $1000-$13FF (or $0000-$03FF);
-							3: chr_bank_3 <= prg_din;       // Select 1 KB CHR bank at PPU $1400-$17FF (or $0400-$07FF);
-							4: chr_bank_4 <= prg_din;       // Select 1 KB CHR bank at PPU $1800-$1BFF (or $0800-$0BFF);
-							5: chr_bank_5 <= prg_din;       // Select 1 KB CHR bank at PPU $1C00-$1FFF (or $0C00-$0FFF);
-							6: prg_bank_0 <= prg_din;       // Select 8 KB PRG ROM bank at $8000-$9FFF (or $C000-$DFFF);
-							7: prg_bank_1 <= prg_din;       // Select 8 KB PRG ROM bank at $A000-$BFFF
+							0: {chr_bank_0,chr_bank_0_0} <= {1'b0,reg_din};  // Select 2 KB CHR bank at PPU $0000-$07FF (or $1000-$17FF);
+							1: {chr_bank_1,chr_bank_1_0} <= {1'b0,reg_din};  // Select 2 KB CHR bank at PPU $0800-$0FFF (or $1800-$1FFF);
+							2: chr_bank_2 <= reg_din;       // Select 1 KB CHR bank at PPU $1000-$13FF (or $0000-$03FF);
+							3: chr_bank_3 <= reg_din;       // Select 1 KB CHR bank at PPU $1400-$17FF (or $0400-$07FF);
+							4: chr_bank_4 <= reg_din;       // Select 1 KB CHR bank at PPU $1800-$1BFF (or $0800-$0BFF);
+							5: chr_bank_5 <= reg_din;       // Select 1 KB CHR bank at PPU $1C00-$1FFF (or $0C00-$0FFF);
+							6: prg_bank_0 <= reg_din;       // Select 8 KB PRG ROM bank at $8000-$9FFF (or $C000-$DFFF);
+							7: prg_bank_1 <= reg_din;       // Select 8 KB PRG ROM bank at $A000-$BFFF
 						endcase
 					end
-					3'b01_0: if (!mapper208) mirroring <= !prg_din[0];  // Mirroring ($A000-$BFFE, even)
-					3'b01_1: {ram_enable, ram_protect, ram6_enable, ram6_protect} <= {{4{prg_din[7]}},{4{prg_din[6]}}, prg_din[5:4]}; // PRG RAM protect ($A001-$BFFF, odd)
-					3'b10_0: irq_latch <= prg_din;                      // IRQ latch ($C000-$DFFE, even)
+					3'b01_0: if (!mapper208) mirroring <= !reg_din[0];  // Mirroring ($A000-$BFFE, even)
+					3'b01_1: begin
+						{ram_enable, ram_protect, ram6_enable, ram6_protect} <= {{4{reg_din[7]}},{4{reg_din[6]}}, reg_din[5:4]}; // PRG RAM protect ($A001-$BFFF, odd)
+						m44_block <= reg_din[2:0];
+					end
+					3'b10_0: irq_latch <= reg_din;                      // IRQ latch ($C000-$DFFE, even)
 					3'b10_1: begin // IRQ reload ($C001-$DFFF, odd)
 						// For one counter clock after taking a reload, the chip drops a new request and
 						// only the clear lands: $28 then reads back as $A8 on Sharp, $FF on NEC.
@@ -624,9 +649,9 @@ end else begin
 				5'b101?_0: prg_bank_0[5:0] <= prg_din[5:0];  // Select 8 KB PRG ROM bank at $8000-$9FFF
 				5'b110?_0: prg_bank_1[5:0] <= prg_din[5:0];  // Select 8 KB PRG ROM bank at $A000-$BFFF
 				5'b111?_0: prg_bank_2[5:0] <= prg_din[5:0];  // Select 8 KB PRG ROM bank at $C000-$DFFF
-				5'b1010_1: prg_bank_0[5:0] <= prg_din[7:2];  // Select 8 KB PRG ROM bank at $8000-$9FFF
-				5'b1011_1: prg_bank_1[5:0] <= prg_din[7:2];  // Select 8 KB PRG ROM bank at $A000-$BFFF
-				5'b1100_1: prg_bank_2[5:0] <= prg_din[7:2];  // Select 8 KB PRG ROM bank at $C000-$DFFF
+				5'b1010_1: prg_bank_0[5:0] <= x1017_prg_bank;  // Select 8 KB PRG ROM bank at $8000-$9FFF
+				5'b1011_1: prg_bank_1[5:0] <= x1017_prg_bank;  // Select 8 KB PRG ROM bank at $A000-$BFFF
+				5'b1100_1: prg_bank_2[5:0] <= x1017_prg_bank;  // Select 8 KB PRG ROM bank at $C000-$DFFF
 			endcase
 		end
 	
@@ -702,9 +727,9 @@ end else begin
 		// This is because this version of the MMC3 generates IRQs when the scanline counter is equal to 0.
 		// In the community, this is known as the "normal" or "new" behavior.
 
-		last_a12 <= chr_ain_o[12];
-		if ((acclaim && (!last_a12 && chr_ain_o[12]) && (a12_ctr == 6)) ||
-			(~acclaim && (!last_a12 && chr_ain_o[12]) && (a12_ctr == 0))) begin
+		last_a12 <= irq_a12;
+		if ((acclaim && (!last_a12 && irq_a12) && (a12_ctr == 6)) ||
+			(~acclaim && (!last_a12 && irq_a12) && (a12_ctr == 0))) begin
 			counter <= new_counter;
 	
 			// MMC Scanline
@@ -767,10 +792,20 @@ assign SS_MAP3_BACK[39:32] = m268_reg[4];
 assign SS_MAP3_BACK[47:40] = m268_reg[5];
 assign SS_MAP3_BACK[   48] = chr_bank_0_0;
 assign SS_MAP3_BACK[   49] = chr_bank_1_0;
-assign SS_MAP3_BACK[63:50] = 14'b0; // free to be used
+assign SS_MAP3_BACK[52:50] = m44_block;
+assign SS_MAP3_BACK[63:53] = 11'b0; // free to be used
+
+assign SS_MAP4_BACK[ 7: 0] = m45_reg[0];
+assign SS_MAP4_BACK[15: 8] = m45_reg[1];
+assign SS_MAP4_BACK[23:16] = m45_reg[2];
+assign SS_MAP4_BACK[31:24] = m45_reg[3];
+assign SS_MAP4_BACK[34:32] = m45_index;
+assign SS_MAP4_BACK[42:35] = m52_reg;
+assign SS_MAP4_BACK[63:43] = 21'b0; // free to be used
 
 // The PRG bank to load. Each increment here is 8kb. So valid values are 0..63.
 reg [7:0] prgsel;
+wire fixed_bank = prg_ain[13] ? prg_ain[14] : (prg_ain[14] ^ prg_rom_bank_mode); // last two banks
 always @* begin
 	casez({prg_ain[14:13], prg_rom_bank_mode && prg_invert_support})
 		3'b00_0: prgsel = prg_bank_0;  // $8000 mode 0
@@ -793,12 +828,16 @@ always @* begin
 	if (mapper205) prgsel[7:4] = {2'b00, mapper37_multicart[1], mapper37_multicart[0] | (prgsel[4] & !mapper37_multicart[1])};
 
 	if (mapper189 || mapper208) prgsel = {2'b00,mapper189_prgsel,prg_ain[14:13]};
+	if (mapper44) prgsel = (&m44_block[2:1]) ? {3'b011, prgsel[4:0]} : {1'b0, m44_block, prgsel[3:0]};
+	if (mapper198 && oversized && |prgsel[7:6]) prgsel[7:4] = 4'h4; // fixed banks are in the 128KB chip
+	if (mapper245) prgsel[7:6] = {1'b0, chrsel[1]};
+	if (mapper513) prgsel[7:6] = fixed_bank ? 2'b00 : (&chrsel[7:6]) ? 2'b10 : chrsel[7:6];
 	if (!oversized) prgsel[7:6] = 2'b00;
 end
 
 // The CHR bank to load. Each increment here is 1kb. So valid values are 0..255.
 reg [8:0] chrsel;
-wire use_chr_ain_12 = chr_ain[12] ^ (chr_a12_invert && chr_invert_support);
+wire use_chr_ain_12 = (chr_ain[12] & ~mapper245) ^ (chr_a12_invert && chr_invert_support);
 always @* begin
 	if (!mapper76) begin
 		casez({use_chr_ain_12, chr_ain[11], chr_ain[10]})
@@ -915,21 +954,24 @@ assign chr_aout =
 		(mapper268)                          ? {4'b10_00,              map268c, chr_ain[9:0]} :   // Mapper 268 override
 		(mapper45 & flags[15])               ? {9'b11_1111_111, chr_ain[12:0]} : // Mapper 45 unbanked 8KB CHR-RAM
 		(mapper45)                           ? {2'b10, m45_reg[2][5:4], m45_chr_final, chr_ain[9:0]} : // Mapper 45 CHR-ROM
+		(mapper44)                           ? {2'b10, (&m44_block[2:1]) ? {2'b11, chrsel[7:0]} : {m44_block, chrsel[6:0]}, chr_ain[9:0]} :
+		(mapper513)                          ? {7'b11_1100_0, chrsel[4:0], chr_ain[9:0]} : // 32KB battery CHR-RAM, kept where saves are
+		((mapper199 | mapper245) & flags[15]) ? {9'b10_0000_000, chr_ain[12:0]} : // unbanked 8KB CHR-RAM
 		(mapper52)                           ? {2'b10,         m52_chr_final, chr_ain[9:0]} : // Mapper 52 CHR override
 		                                       {3'b10_0,                chrsel, chr_ain[9:0]};    // Standard MMC3 CHR-ROM/RAM
 
-// Waixing FS303 (mapper 195) has 4KB of PRG-RAM at $5000-$5FFF, always
+// Waixing boards (195, 198 and 199) have 4KB of PRG-RAM at $5000-$5FFF, always
 // enabled and writable regardless of the MMC3 WRAM enable/protect bits.
 // Waixing originals/translations (e.g. Kyattou Ninden Teyandee (Ch))
 // use it as work RAM and freeze without it.
-wire ram_a13_195 = mapper195 && (prg_ain[15:12] == 4'h5);
+wire ram_a13_195 = (mapper195 || mapper198 || mapper199) && (prg_ain[15:12] == 4'h5);
 wire ram_a13 = (mapper268 && m268_reg[3][5] && (prg_ain[15:12] == 4'h5)) || ram_a13_195;
 assign prg_is_ram = ram_a13_195
 					|| ((ram_a13 || (prg_ain[15:13] == 3'b011) && ((prg_ain[12:8] == 5'b1_1111) | ~internal_128)) //(>= 'h6000 && < 'h8000) && (==7Fxx or external_ram)
 					&& ((ram_enable_a && !(ram_protect_a && prg_write)) || no_prot)); // better slacks if set ram_enable and ram_protect registers for no_prot?
-assign prg_allow = prg_ain[15] && !prg_write || (prg_is_ram && !mapper47 && !mapper208);
+assign prg_allow = prg_ain[15] && !prg_write || (prg_is_ram && !mapper47 && !mapper208 && !mapper513);
 wire [21:0] prg_ram = {8'b11_1100_00, ram_a13, internal_128 ? 6'b000000 : MMC6 ? {3'b000, prg_ain[9:7]} : prg_ain[12:7], prg_ain[6:0]};
-assign prg_aout = prg_is_ram  && !mapper47 && !mapper208 && !DxROM && !mapper95 && !mapper88 ? prg_ram : prg_aout_tmp;
+assign prg_aout = prg_is_ram  && !mapper47 && !mapper208 && !mapper513 && (!DxROM || dxrom_ram) && !mapper95 && !mapper88 ? prg_ram : prg_aout_tmp;
 assign vram_a10 = TxSROM ? chrsel[7] :              // TxSROM do not support mirroring
 					mapper95 ? chrsel[5] :          // mapper95 does not support mirroring
 					mapper154 ? mirroring :         // mapper154 does not support mirroring
@@ -938,15 +980,16 @@ assign vram_a10 = TxSROM ? chrsel[7] :              // TxSROM do not support mir
 assign vram_ce = chr_ain[13] && !four_screen_mirroring;
 
 // savestate
-localparam SAVESTATE_MODULES    = 3;
+localparam SAVESTATE_MODULES    = 4;
 wire [63:0] SaveStateBus_wired_or[0:SAVESTATE_MODULES-1];
-wire [63:0] SS_MAP1, SS_MAP2, SS_MAP3;
-wire [63:0] SS_MAP1_BACK, SS_MAP2_BACK, SS_MAP3_BACK;	
-wire [63:0] SaveStateBus_Dout_active = SaveStateBus_wired_or[0] | SaveStateBus_wired_or[1] | SaveStateBus_wired_or[2];
+wire [63:0] SS_MAP1, SS_MAP2, SS_MAP3, SS_MAP4;
+wire [63:0] SS_MAP1_BACK, SS_MAP2_BACK, SS_MAP3_BACK, SS_MAP4_BACK;	
+wire [63:0] SaveStateBus_Dout_active = SaveStateBus_wired_or[0] | SaveStateBus_wired_or[1] | SaveStateBus_wired_or[2] | SaveStateBus_wired_or[3];
 	
 eReg_SavestateV #(SSREG_INDEX_MAP1, 64'h0000000000000000) iREG_SAVESTATE_MAP1 (clk, SaveStateBus_Din, SaveStateBus_Adr, SaveStateBus_wren, SaveStateBus_rst, SaveStateBus_wired_or[0], SS_MAP1_BACK, SS_MAP1);  
 eReg_SavestateV #(SSREG_INDEX_MAP2, 64'h0000000000000000) iREG_SAVESTATE_MAP2 (clk, SaveStateBus_Din, SaveStateBus_Adr, SaveStateBus_wren, SaveStateBus_rst, SaveStateBus_wired_or[1], SS_MAP2_BACK, SS_MAP2);  
 eReg_SavestateV #(SSREG_INDEX_MAP3, 64'h0000000000000000) iREG_SAVESTATE_MAP3 (clk, SaveStateBus_Din, SaveStateBus_Adr, SaveStateBus_wren, SaveStateBus_rst, SaveStateBus_wired_or[2], SS_MAP3_BACK, SS_MAP3);  
+eReg_SavestateV #(SSREG_INDEX_MAP4, 64'h0000000000000000) iREG_SAVESTATE_MAP4 (clk, SaveStateBus_Din, SaveStateBus_Adr, SaveStateBus_wren, SaveStateBus_rst, SaveStateBus_wired_or[3], SS_MAP4_BACK, SS_MAP4);
 
 assign SaveStateBus_Dout = enable ? SaveStateBus_Dout_active : 64'h0000000000000000;
 

@@ -28,6 +28,7 @@ package regs_savestates;
 	parameter [9:0] SSREG_INDEX_APU_CH5  = 10'd15;  parameter [63:0] SSREG_DEFAULT_APU_CH5  = 64'h0000000000000000;
 
 	parameter [9:0] SSREG_INDEX_TOP      = 10'd24;  parameter [63:0] SSREG_DEFAULT_TOP      = 64'h0000000000000000;
+	parameter [9:0] SSREG_INDEX_PPU_3    = 10'd25;  parameter [63:0] SSREG_DEFAULT_PPU_3    = 64'h0000000000000000;
 
 	parameter [9:0] SSREG_INDEX_EXT      = 10'd28;  parameter [63:0] SSREG_DEFAULT_EXT      = 64'h0000000000000000;
 

@@ -102,11 +102,18 @@ always @(posedge clk)
 	if (mclk_ce)
 		m2_clocks <= ~m2 ? 2'd0 : (m2_clocks == 2'd3) ? 2'd3 : m2_clocks + 2'd1;
 
+// M2 stops while the CPU is held in reset. Carts with no reset line notice that.
+reg  [5:0] m2_low = 0;
+wire       m2_stopped = &m2_low;
+always @(posedge clk)
+	if (mclk_ce)
+		m2_low <= m2 ? 6'd0 : m2_stopped ? m2_low : m2_low + 6'd1;
+
 // These memories are on the Vs. CPU board rather than any individual ROM
 // board. The CPU RAM has only eleven address inputs and therefore repeats four
 // times through $6000-$7FFF. All four nametable pages are physically present.
 wire vs_prg_ram = vs_mode && (prg_ain[15:13] == 3'b011);
-wire vs_nametable_ram = vs_mode && chr_ain[13];
+wire vs_nametable_ram = (vs_mode || me[151]) && chr_ain[13]; // 151 is a Vs. board even without a Vs. header
 wire [21:0] vs_prg_ram_addr = {9'b11_1100_000, 2'b00, prg_ain[10:0]};
 wire [21:0] vs_nametable_ram_addr = {10'b11_1111_1100, chr_ain[11:0]};
 
@@ -367,8 +374,9 @@ MMC2 mmc2(
 
 //*****************************************************************************//
 // Name   : MMC3                                                               //
-// Mappers: 4, 33, 37, 45, 47, 48, 52, 74, 76, 80, 82, 88, 95, 112, 118, 119,  //
-//          154, 189, 191, 192, 194, 195, 196, 205, 206, 207, 208, 268         //
+// Mappers: 4, 33, 37, 44, 45, 47, 48, 52, 74, 76, 80, 82, 88, 95, 112, 118,   //
+//          119, 154, 189, 191, 192, 194, 195, 196, 198, 199, 205, 206, 207,   //
+//          208, 245, 250, 268, 513, 552                                       //
 // Status : Working -- Blaarg IRQ timing test fails, but may be submapper      //
 // Notes  : While currently working well, this mapper could use a full review. //
 // Games  : Crystalis, Battletoads                                             //
@@ -376,7 +384,7 @@ MMC2 mmc2(
 wire mmc3_en = me[118] | me[119] | me[47] | me[206] | me[112] | me[88] | me[154] | me[95]
 	| me[76] | me[80] | me[82] | me[207] | me[48] | me[33] | me[37] | me[74] | me[191]
 	| me[192] | me[194] | me[195] | me[196] | me[4] | me[189] | me[268] | me[205] | me[208]
-	| me[45] | me[52];
+	| me[45] | me[52] | me[552] | me[44] | me[198] | me[199] | me[245] | me[250] | me[513];
 
 MMC3 mmc3 (
 	.clk        (clk),
@@ -657,7 +665,7 @@ Mapper18 map18(
 
 //*****************************************************************************//
 // Name   : BNROM                                                              //
-// Mappers: 34                                                                 //
+// Mappers: 34, 39, 177, 241, 521                                              //
 // Status : Working                                                            //
 // Notes  :                                                                    //
 // Games  : Mashou, Deadly Towers                                              //
@@ -665,7 +673,7 @@ Mapper18 map18(
 Mapper34 map34(
 	.clk        (clk),
 	.ce         (ce),
-	.enable     (me[34]),
+	.enable     (me[34] | me[39] | me[177] | me[241] | me[521]),
 	.flags      (flags),
 	.prg_ain    (prg_ain),
 	.prg_aout_b (prg_addr_b),
@@ -826,12 +834,12 @@ Mapper65 map65(
 
 //*********************************************************************************//
 // Name   : GxROM                                                                  //
-// Mappers: 11, 38, 46, 66, 86, 87, 101, 140, 144                                  //
+// Mappers: 11, 38, 46, 66, 86, 87, 101, 140, 144, 240                             //
 // Status : 38/66 - Working, 38/87/101/140/144 - Needs eval, 86 - No Audio Samples //
 // Notes  :                                                                        //
 // Games  : Doraemon, Dragon Power, Sidewinder (145), Taiwan Mahjong 16 (149)      //
 //*********************************************************************************//
-wire mapper66_en = me[11] | me[38] | me[46] | me[86] | me[87] | me[101] | me[140] | me[66] | me[144] | me[145] | me[149];
+wire mapper66_en = me[11] | me[38] | me[46] | me[86] | me[87] | me[101] | me[140] | me[66] | me[144] | me[145] | me[149] | me[240];
 Mapper66 map66(
 	.clk        (clk),
 	.ce         (ce),
@@ -1415,7 +1423,7 @@ Mapper218 map218(
 
 //*****************************************************************************//
 // Name   : Mapper 227                                                 //
-// Mappers: 227                                                                //
+// Mappers: 227, 242                                                           //
 // Status : Needs evaluation                                                   //
 // Notes  :                                                                    //
 // Games  : 1200-in-1, 600-in-1, Bio Hazard                                    //
@@ -1423,7 +1431,7 @@ Mapper218 map218(
 Mapper227 map227(
 	.clk        (clk),
 	.ce         (ce),
-	.enable     (me[227]),
+	.enable     (me[227] | me[242]),
 	.flags      (flags),
 	.prg_ain    (prg_ain),
 	.prg_aout_b (prg_addr_b),
@@ -1510,7 +1518,7 @@ Mapper234 map234(
 
 //*****************************************************************************//
 // Name   : Mapper 246                                                         //
-// Mappers: 246                                                                 //
+// Mappers: 246, 193                                                           //
 // Status : Needs evaluation                                                   //
 // Notes  :                                                                    //
 // Games  : Feng Shen Bang                                                     //
@@ -1518,7 +1526,7 @@ Mapper234 map234(
 Mapper246 map246(
 	.clk        (clk),
 	.ce         (ce),
-	.enable     (me[246]),
+	.enable     (me[246] | me[193]),
 	.flags      (flags),
 	.prg_ain    (prg_ain),
 	.prg_aout_b (prg_addr_b),
@@ -1607,13 +1615,20 @@ NesEvent nesev(
 	.irq_b      (irq_b),
 	.flags_out_b(flags_out_b),
 	.audio_in   (audio_in),
-	.audio_b    (audio_out_b)
+	.audio_b    (audio_out_b),
+	// savestates
+	.SaveStateBus_Din  (SaveStateBus_Din ),
+	.SaveStateBus_Adr  (SaveStateBus_Adr ),
+	.SaveStateBus_wren (SaveStateBus_wren),
+	.SaveStateBus_rst  (SaveStateBus_rst ),
+	.SaveStateBus_load (SaveStateBus_load ),
+	.SaveStateBus_Dout (SaveStateBus_wired_or[42])
 );
 
 
 //*****************************************************************************//
 // Name   : Konami VRC-1                                                       //
-// Mappers: 75                                                                 //
+// Mappers: 75, 151 (Vs. System games)                                         //
 // Status : Needs Evaluation                                                   //
 // Notes  :                                                                    //
 // Games  : King Kong 2, Exciting Boxing, Tetsuwan Atom                        //
@@ -1621,7 +1636,7 @@ NesEvent nesev(
 VRC1 vrc1(
 	.clk        (clk),
 	.ce         (ce),
-	.enable     (me[75]),
+	.enable     (me[75] | me[151]),
 	.flags      (flags),
 	.prg_ain    (prg_ain),
 	.prg_aout_b (prg_addr_b),
@@ -1689,7 +1704,7 @@ VRC3 vrc3(
 
 //*****************************************************************************//
 // Name   : Konami VRC2/4                                                      //
-// Mappers: 21, 22, 23, 25, 27 (pirate of 23)                                  //
+// Mappers: 21, 22, 23, 25, 27 (pirate of 23), 252, 253 (part CHR-RAM)         //
 // Status : Needs Evaluation                                                   //
 // Notes  :                                                                    //
 // Games  : Wai Wai World 2, Twinbee 3, Contra (j), Gradius II (j)             //
@@ -1697,7 +1712,7 @@ VRC3 vrc3(
 VRC24 vrc24(
 	.clk        (clk),
 	.ce         (ce),
-	.enable     (me[21] | me[22] | me[23] | me[25] | me[27]),
+	.enable     (me[21] | me[22] | me[23] | me[25] | me[27] | me[252] | me[253]),
 	.flags      (flags),
 	.prg_ain    (prg_ain),
 	.prg_aout_b (prg_addr_b),
@@ -1951,7 +1966,7 @@ Nanjing map163(
 
 //*****************************************************************************//
 // Name   : Waixing 164                                                        //
-// Mappers: 164                                                                //
+// Mappers: 164, 178                                                           //
 // Status : Working                                                            //
 // Notes  :                                                                    //
 // Games  : Final Fantasy V                                                    //
@@ -1959,7 +1974,7 @@ Nanjing map163(
 Mapper164 map164(
 	.clk        (clk),
 	.ce         (ce),
-	.enable     (me[164]),
+	.enable     (me[164] | me[178]),
 	.flags      (flags),
 	.prg_ain    (prg_ain),
 	.prg_aout_b (prg_addr_b),
@@ -2239,15 +2254,17 @@ Mapper225 map225(
 
 //*****************************************************************************//
 // Name   : Mapper 200                                                         //
-// Mappers: 200, 212                                                           //
+// Mappers: 200, 212, 58, 59, 60, 61, 213, 221, 226, 229                       //
 // Status : Working                                                            //
-// Notes  : Simple address-latch multicart (NROM-128 style)                    //
+// Notes  : Simple multicarts, mostly address latches                          //
 // Games  : 36-in-1                                                            //
 //*****************************************************************************//
 Mapper200 map200(
 	.clk        (clk),
 	.ce         (ce),
-	.enable     (me[200] | me[212]),
+	.enable     (me[200] | me[212] | me[58] | me[59] | me[60] | me[61] | me[213] | me[221] | me[226] | me[229]),
+	.reset      (reset),
+	.m2_stopped (m2_stopped),
 	.flags      (flags),
 	.prg_ain    (prg_ain),
 	.prg_aout_b (prg_addr_b),
@@ -2624,7 +2641,7 @@ always @* begin
 end
 
 // savestates
-localparam SAVESTATE_MODULES    = 42;
+localparam SAVESTATE_MODULES    = 43;
 wire [63:0] SaveStateBus_wired_or[0:SAVESTATE_MODULES-1];
 
 assign SaveStateBus_Dout  = SaveStateBus_wired_or[ 0] | SaveStateBus_wired_or[ 1] | SaveStateBus_wired_or[ 2] | SaveStateBus_wired_or[ 3] | SaveStateBus_wired_or[ 4] |
@@ -2635,7 +2652,7 @@ assign SaveStateBus_Dout  = SaveStateBus_wired_or[ 0] | SaveStateBus_wired_or[ 1
 									  SaveStateBus_wired_or[25] | SaveStateBus_wired_or[26] | SaveStateBus_wired_or[27] | SaveStateBus_wired_or[28] | SaveStateBus_wired_or[29] |
 									  SaveStateBus_wired_or[30] | SaveStateBus_wired_or[31] | SaveStateBus_wired_or[32] | SaveStateBus_wired_or[33] | SaveStateBus_wired_or[34] |
 									  SaveStateBus_wired_or[35] | SaveStateBus_wired_or[36] | SaveStateBus_wired_or[37] | SaveStateBus_wired_or[38] | SaveStateBus_wired_or[39] |
-									  SaveStateBus_wired_or[40] | SaveStateBus_wired_or[41];
+									  SaveStateBus_wired_or[40] | SaveStateBus_wired_or[41] | SaveStateBus_wired_or[42];
 
 localparam SAVESTATERAM_MODULES    = 4;
 wire [7:0] SaveStateRAM_wired_or[0:SAVESTATERAM_MODULES-1];

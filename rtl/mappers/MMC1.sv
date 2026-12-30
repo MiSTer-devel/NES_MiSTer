@@ -49,6 +49,8 @@ wire chr_allow;
 wire vram_a10;
 wire vram_ce;
 wire mapper171 = (flags[7:0] == 171); //Mapper 171 has hardwired mirroring
+wire mapper1 = ({flags[18:17],flags[7:0]} == 1);
+wire serom = mapper1 && (flags[24:21] == 5); // SEROM, SHROM: 32KB PRG wired straight to the CPU
 reg [15:0] flags_out = {12'h0, 1'b1, 3'b0};
 
 reg [4:0] shift;
@@ -93,7 +95,7 @@ always @(posedge clk)
 		control <= 5'b0_11_00;
 		chr_bank_0 <= 0;
 		chr_bank_1 <= 0;
-		prg_bank <= 5'b10000;
+		prg_bank <= 0;
 		delay_ctrl <= 0;
 	end else if (SaveStateBus_load) begin
 		shift      <= SS_MAP1[ 4: 0];
@@ -145,6 +147,7 @@ always @* begin
 		3'b11_0: prgsel = prg_bank[3:0];                // Swap 16Kb at $8000 with $8000 access, so select page based on prg_bank (register 3)
 		3'b11_1: prgsel = 4'b1111;                      // Swap 16Kb at $8000 with $C000 access, so select last page (hardcoded)
 	endcase
+	if (serom) prgsel = {3'b000, prg_ain[14]};
 end
 
 // The CHR bank to load. Each increment here is 4 kb. So valid values are 0..31.
@@ -191,7 +194,11 @@ end
 assign vram_a10 = vram_a10_t;
 assign vram_ce = chr_ain[13];
 
-wire prg_is_ram = prg_ain >= 'h6000 && prg_ain < 'h8000;
+// MMC1A (155) cannot disable its RAM. Old headers call those games mapper 1 too, so only NES 2.0 obeys the bit.
+// SNROM, with a single 8KB RAM and 8KB of CHR, wires CHR A16 to the RAM's other enable.
+wire snrom = (chr_size == 0) && !flags[61] && (flags[10:8] <= 3'd4) && ({prg_ram_size, prg_nvram_size} == 8'h70 || {prg_ram_size, prg_nvram_size} == 8'h07);
+wire ram_off = flags[35] && mapper1 && (prg_bank[4] || (snrom && chrsel[4]));
+wire prg_is_ram = prg_ain >= 'h6000 && prg_ain < 'h8000 && !ram_off;
 assign prg_allow = prg_ain[15] && !prg_write || prg_is_ram;
 wire [21:0] prg_ram = {7'b11_1100_0, prg_ram_a14_13, prg_ain[12:0]};
 
@@ -231,7 +238,14 @@ module NesEvent(
 	inout        irq_b,       // IRQ
 	input [15:0] audio_in,    // Inverted audio from APU
 	inout [15:0] audio_b,     // Mixed audio output
-	inout [15:0] flags_out_b  // flags {0, 0, 0, 0, has_savestate, prg_conflict, prg_bus_write, has_chr_dout}
+	inout [15:0] flags_out_b, // flags {0, 0, 0, 0, has_savestate, prg_conflict, prg_bus_write, has_chr_dout}
+	// savestates
+	input       [63:0]  SaveStateBus_Din,
+	input       [ 9:0]  SaveStateBus_Adr,
+	input               SaveStateBus_wren,
+	input               SaveStateBus_rst,
+	input               SaveStateBus_load,
+	output      [63:0]  SaveStateBus_Dout
 );
 
 assign prg_aout_b   = enable ? prg_aout : 22'hZ;
@@ -265,7 +279,13 @@ MMC1 mmc1_nesevent(
 	.irq_b      (),
 	.flags_out_b(flags_out_b),
 	.audio_in   (audio_in),
-	.audio_b    (audio_b)
+	.audio_b    (audio_b),
+	.SaveStateBus_Din  (SaveStateBus_Din ),
+	.SaveStateBus_Adr  (SaveStateBus_Adr ),
+	.SaveStateBus_wren (SaveStateBus_wren),
+	.SaveStateBus_rst  (SaveStateBus_rst ),
+	.SaveStateBus_load (SaveStateBus_load),
+	.SaveStateBus_Dout (mmc1_ss_dout)
 );
 
 // $A000-BFFF:   [...I OAA.]
@@ -285,6 +305,10 @@ if (~enable) begin
 	old_val <= 0;
 	unlocked <= 0;
 	counter <= 0;
+end else if (SaveStateBus_load) begin
+	counter  <= SS_MAP2[29: 0];
+	unlocked <= SS_MAP2[   30];
+	old_val  <= SS_MAP2[   31];
 end else if (ce) begin
 	// Handle unlock.
 	if (mmc1_chr[3] && !old_val) unlocked <= 1;
@@ -327,5 +351,18 @@ end
 
 // 8kB CHR RAM.
 assign chr_aout = {9'b10_0000_000, chr_ain[12:0]};
+
+// savestate: the inner MMC1 uses the first word
+wire [63:0] SS_MAP2;
+wire [63:0] SS_MAP2_BACK;
+wire [63:0] mmc1_ss_dout;
+wire [63:0] SaveStateBus_Dout_active;
+assign SS_MAP2_BACK[29: 0] = counter;
+assign SS_MAP2_BACK[   30] = unlocked;
+assign SS_MAP2_BACK[   31] = old_val;
+assign SS_MAP2_BACK[63:32] = 32'b0; // free to be used
+eReg_SavestateV #(SSREG_INDEX_MAP2, 64'h0000000000000000) iREG_SAVESTATE_MAP2 (clk, SaveStateBus_Din, SaveStateBus_Adr, SaveStateBus_wren, SaveStateBus_rst, SaveStateBus_Dout_active, SS_MAP2_BACK, SS_MAP2);
+
+assign SaveStateBus_Dout = enable ? (SaveStateBus_Dout_active | mmc1_ss_dout) : 64'h0000000000000000;
 
 endmodule
