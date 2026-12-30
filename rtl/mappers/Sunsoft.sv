@@ -3,7 +3,7 @@ module Mapper69(
 	input        clk,         // System clock
 	input        ce,          // M2 ~cpu_clk
 	input        enable,      // Mapper enabled
-	input [31:0] flags,       // Cart flags
+	input [63:0] flags,       // Cart flags
 	input [15:0] prg_ain,     // prg address
 	inout [21:0] prg_aout_b,  // prg address out
 	input        prg_read,    // prg read
@@ -115,7 +115,7 @@ end else if (ce) begin
 					0,1,2,3,4,5,6,7: chr_bank[addr[2:0]] <= prg_din;
 					8,9,10,11:       prg_bank[addr[1:0]] <= prg_din[4:0];
 					12:              mirroring <= prg_din[1:0];
-					13:              {irq_countdown, irq_trigger} <= {prg_din[7], prg_din[0]};
+					13:              {irq_countdown, irq_trigger, irq} <= {prg_din[7], prg_din[0], 1'b0}; // any write acknowledges
 					14:              irq_counter[7:0] <= prg_din;
 					15:              irq_counter[15:8] <= prg_din;
 				endcase
@@ -172,9 +172,14 @@ always begin
 	chrout = chr_bank[chr_ain[12:10]];
 end
 
+// Bank lines the RAM does not have are ignored. Old headers cannot give a size, so they get 8KB.
+wire [3:0] ram_size = (flags[29:26] > flags[34:31]) ? flags[29:26] : flags[34:31];
+wire has_ram = !flags[35] || |ram_size;
+wire [4:0] ram_mask = {ram_size > 4'd11, ram_size > 4'd10, ram_size > 4'd9, ram_size > 4'd8, ram_size > 4'd7};
+
 wire ram_cs = (prg_ain[15:13] == 3'b011 && ram_select);
-assign prg_aout = {ram_cs ? 4'b1111 : 4'b0000, prgout[4:0], prg_ain[12:0]};
-assign prg_allow = (prg_ain >= 16'h6000) && (ram_cs ? ram_enable : !prg_write);
+assign prg_aout = {ram_cs ? {4'b1111, prgout[4:0] & ram_mask} : {4'b0000, prgout[4:0]}, prg_ain[12:0]};
+assign prg_allow = (prg_ain >= 16'h6000) && (ram_cs ? (ram_enable && has_ram) : !prg_write);
 assign chr_allow = flags[15];
 assign chr_aout = {4'b10_00, chrout, chr_ain[9:0]};
 assign vram_ce = chr_ain[13];

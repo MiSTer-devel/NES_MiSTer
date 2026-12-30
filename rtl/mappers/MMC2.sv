@@ -5,7 +5,7 @@ module MMC2(
 	input        clk,         // System clock
 	input        ce,          // M2 ~cpu_clk
 	input        enable,      // Mapper enabled
-	input [31:0] flags,       // Cart flags
+	input [63:0] flags,       // Cart flags
 	input [15:0] prg_ain,     // prg address
 	inout [21:0] prg_aout_b,  // prg address out
 	input        prg_read,    // prg read
@@ -178,7 +178,7 @@ always @* begin
 	endcase
 end
 
-assign prg_aout = {5'b00_000, prgsel, prg_ain[12:0]};
+wire [21:0] prg_aout_tmp = {5'b00_000, prgsel, prg_ain[12:0]};
 
 // The CHR bank to load. Each increment here is 4kb. So valid values are 0..31.
 reg [4:0] chrsel;
@@ -197,7 +197,10 @@ assign chr_aout = {5'b100_00, chrsel, chr_ain[11:0]};
 assign vram_a10 = mirroring ? chr_ain[11] : chr_ain[10];
 assign vram_ce = chr_ain[13];
 
-assign prg_allow = prg_ain[15] && !prg_write;
+// Only the PlayChoice-10 board has cart RAM.
+wire prg_is_ram = (prg_ain[15:13] == 3'b011) && (|flags[29:26] || |flags[34:31]);
+assign prg_allow = prg_ain[15] && !prg_write || prg_is_ram;
+assign prg_aout = prg_is_ram ? {9'b11_1100_000, prg_ain[12:0]} : prg_aout_tmp;
 assign chr_allow = flags[15];
 
 // savestate

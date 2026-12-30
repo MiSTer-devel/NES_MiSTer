@@ -194,6 +194,7 @@ always @(posedge clk) begin
 		irq_mode      <= SS_MAP6[ 7: 0];
 		irq_pending   <= SS_MAP6[    8];
 		irq_dis       <= SS_MAP6[    9];
+		irq_enable    <= SS_MAP6[   12];
 	end else if (ce && prg_write) begin // $5000-$FFFF
 		casez({prg_ain[15:11], prg_ain[2:0]})
 			8'b0101_1_?00: multiplier_1 <= prg_din;                                  // $5800
@@ -311,7 +312,8 @@ assign SS_MAP6_BACK[ 7: 0] = irq_mode;
 assign SS_MAP6_BACK[    8] = irq_pending;
 assign SS_MAP6_BACK[    9] = irq_dis;
 assign SS_MAP6_BACK[11:10] = chr_latch;
-assign SS_MAP6_BACK[63:12] = 52'b0; // free to be used
+assign SS_MAP6_BACK[   12] = irq_enable;
+assign SS_MAP6_BACK[63:13] = 51'b0; // free to be used
 
 wire prg_6xxx = prg_ain[15:13] == 2'b011; // $6000-$7FFF
 wire prg_ram = prg_6xxx && !bank_mode[7];

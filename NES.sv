@@ -30,6 +30,7 @@ assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 
 wire [1:0] ar       = status[19:18];
 wire       vcrop_en = status[5];
+wire [11:0] crt_arx, crt_ary;
 wire [3:0] vcopt    = status[38:35];
 reg        en216p;
 reg  [4:0] voff;
@@ -43,8 +44,8 @@ video_freak video_freak
 (
 	.*,
 	.VGA_DE_IN(vga_de),
-	.ARX((!ar) ? (|hide_overscan ? (hide_overscan[1] ? 12'd4 : 12'd128) : 12'd64) : (ar - 1'd1)),
-	.ARY((!ar) ? (|hide_overscan ? (hide_overscan[1] ? 12'd3 : 12'd105) : 12'd49) : 12'd0),
+	.ARX((!ar) ? crt_arx : (ar - 1'd1)),
+	.ARY((!ar) ? crt_ary : 12'd0),
 	.CROP_SIZE((en216p & vcrop_en) ? 10'd216 : 10'd0),
 	.CROP_OFF(voff),
 	.SCALE(status[40:39])
@@ -109,7 +110,7 @@ parameter CONF_STR = {
 	"P2,Input Options;",
 	"P2-;",
 	"P2O9,Swap Joysticks,No,Yes;",
-	"P2OA,Multitap,Disabled,Enabled;",
+	"P2O[111:110],Multitap,Disabled,Four Score,Famicom;",
 	"P2oJK,SNAC,Off,Controllers,Zapper,3D Glasses;",
 	"P2o02,Peripheral,None,Zapper(Mouse),Zapper(Joy1),Zapper(Joy2),Vaus,Vaus(A-Trigger),Powerpad,Family Trainer;",
 	"P2oL,Famicom Keyboard,No,Yes;",
@@ -462,6 +463,7 @@ wire  [2:0] joypad_out;
 wire  [1:0] joypad_clock;
 reg  [23:0] joypad_bits, joypad_bits2;
 reg   [7:0] joypad_d3, joypad_d4;
+reg   [7:0] joypad_exp1, joypad_exp2;
 reg   [1:0] last_joypad_clock;
 
 wire [11:0] powerpad = joyA[22:11] | joyB[22:11] | joyC[22:11] | joyD[22:11];
@@ -476,6 +478,11 @@ wire [7:0] nes_joy_A = { joyA[0], joyA[1], joyA[2], joyA[3], joyA[7], joyA[6], j
 wire [7:0] nes_joy_B = { joyB[0], joyB[1], joyB[2], joyB[3], joyB[7], joyB[6], joyB[5], ~paddle_atr & joyB[4] };
 wire [7:0] nes_joy_C = { joyC[0], joyC[1], joyC[2], joyC[3], joyC[7], joyC[6], joyC[5], ~paddle_atr & joyC[4] };
 wire [7:0] nes_joy_D = { joyD[0], joyD[1], joyD[2], joyD[3], joyD[7], joyD[6], joyD[5], ~paddle_atr & joyD[4] };
+
+// The Four Score chains players 3 and 4 behind 1 and 2 on D0. Famicom adapters
+// put them on the expansion port, D1 of $4016 and $4017.
+wire four_score = (status[111:110] == 2'd1);
+wire famicom_tap = (status[111:110] == 2'd2);
 
 wire mic_button = joyA[9] | joyB[9];
 wire fds_btn = joyA[8] | joyB[8];
@@ -552,8 +559,8 @@ always_comb begin
 		USER_OUT[2]  = 1'b1;
 		USER_OUT[3]  = 1'b1;
 
-		joypad1_data = {2'b0, mic, paddle_en & paddle_btn, joypad_bits[0]};
-		joypad2_data = joypad_bits2[0];
+		joypad1_data = {2'b0, mic, paddle_en ? paddle_btn : (famicom_tap & joypad_exp1[0]), joypad_bits[0]};
+		joypad2_data = {3'b0, famicom_tap & joypad_exp2[0], joypad_bits2[0]};
 
 		// Periphery normally uses port 2. The Vs. gun is an eight-bit serial
 		// device on port 1 and is inserted on D0 above the cabinet I/O packer.
@@ -657,20 +664,26 @@ always @(posedge clk) begin
 		joypad_bits2 <= 0;
 		joypad_d3 <= 0;
 		joypad_d4 <= 0;
+		joypad_exp1 <= 0;
+		joypad_exp2 <= 0;
 		last_joypad_clock <= 0;
 	end else begin
 		if (joypad_out[0]) begin
 			joypad_bits  <= piano ? {15'h0000, uart_data[8:0]}
-				: {status[10] ? {8'h08, nes_joy_C} : 16'hFFFF, joy_swap ? nes_joy_B : nes_joy_A};
-			joypad_bits2 <= {status[10] ? {8'h04, nes_joy_D} : 16'hFFFF, joy_swap ? nes_joy_A : nes_joy_B};
+				: {four_score ? {8'h08, nes_joy_C} : 16'hFFFF, joy_swap ? nes_joy_B : nes_joy_A};
+			joypad_bits2 <= {four_score ? {8'h04, nes_joy_D} : 16'hFFFF, joy_swap ? nes_joy_A : nes_joy_B};
 			joypad_d4 <= paddle_en ? paddle_nes : {4'b1111, powerpad[7], powerpad[11], powerpad[2], powerpad[3]};
 			joypad_d3 <= {powerpad[6], powerpad[10], powerpad[9], powerpad[5], powerpad[8], powerpad[4], powerpad[0], powerpad[1]};
+			joypad_exp1 <= nes_joy_C;
+			joypad_exp2 <= nes_joy_D;
 		end
 		if (!joypad_clock[0] && last_joypad_clock[0]) begin
 			joypad_bits <= {1'b0, joypad_bits[23:1]};
+			joypad_exp1 <= {1'b1, joypad_exp1[7:1]};
 		end
 		if (!joypad_clock[1] && last_joypad_clock[1]) begin
 			joypad_bits2 <= {1'b0, joypad_bits2[23:1]};
+			joypad_exp2 <= {1'b1, joypad_exp2[7:1]};
 			joypad_d4 <= {~paddle_en, joypad_d4[7:1]};
 			joypad_d3 <= {1'b1, joypad_d3[7:1]};
 		end
@@ -1278,17 +1291,39 @@ composite_crop composite_crop
 	.vb_out(comp_vb_c)
 );
 
+wire mix_ce_pix = use_composite ? comp_pix : ce_pix;
+wire mix_hs = use_composite ? comp_hs : HSync;
+wire mix_vs = use_composite ? comp_vs : VSync;
+wire mix_hb = use_composite ? comp_hb_c : HBlank;
+wire mix_vb = use_composite ? comp_vb_c : VBlank;
+
+// "Original" follows the visible picture, so region, overscan and the composite
+// filter all keep their shape. 97/105 is 485 of 525 lines, which gives 8:7 pixels.
+auto_crt_ar #(.DEFAULT_ARX(12'd64), .DEFAULT_ARY(12'd49), .A_V_VIS_NUM(8'd97), .A_V_VIS_DEN(8'd105)) auto_crt_ar
+(
+	.clk(CLK_VIDEO),
+	.reset(1'b0),
+	.ce_pix(mix_ce_pix),
+	.use_b(pal_video),
+	.hsync(mix_hs),
+	.vsync(mix_vs),
+	.hblank(mix_hb),
+	.vblank(mix_vb),
+	.arx(crt_arx),
+	.ary(crt_ary)
+);
+
 video_mixer #(.LINE_LENGTH(260), .HALF_DEPTH(0), .GAMMA(1)) video_mixer
 (
 	.*,
-	.ce_pix(use_composite ? comp_pix : ce_pix),
+	.ce_pix(mix_ce_pix),
 	.R(use_composite ? comp_r : R),
 	.G(use_composite ? comp_g : G),
 	.B(use_composite ? comp_b : B),
-	.HSync(use_composite ? comp_hs : HSync),
-	.VSync(use_composite ? comp_vs : VSync),
-	.HBlank(use_composite ? comp_hb_c : HBlank),
-	.VBlank(use_composite ? comp_vb_c : VBlank),
+	.HSync(mix_hs),
+	.VSync(mix_vs),
+	.HBlank(mix_hb),
+	.VBlank(mix_vb),
 	.freeze_sync(),
 	.VGA_DE(vga_de),
 	.hq2x(scale==1 && !use_composite),
@@ -1531,10 +1566,14 @@ reg [24:0] bytes_left;
 
 wire [7:0] prgrom = ines[4];	// Number of 16384 byte program ROM pages
 wire [7:0] chrrom = ines[5];	// Number of 8192 byte character ROM pages (0 indicates CHR RAM)
-wire [3:0] chrram = ines[11][3:0]; // NES 2.0 CHR-RAM size shift count (64 << count)
+wire [3:0] chrram = |ines[11][3:0] ? ines[11][3:0] : ines[11][7:4]; // NES 2.0 CHR-RAM size shift count (64 << count), plain or battery-backed
 wire has_chr_ram = ~is_nes20 ? (chrrom == 0) : |chrram;
 
-assign mem_data = (state == S_CLEARRAM || (~copybios && state == S_COPYBIOS)) ? (clearval && ~(state == S_COPYBIOS) ? (mapper == 8'd232 ? 8'h00 : cleardata) : 8'h00) : indata;
+// Ying Xiong Yuan Yi Jing Chuan Qi (245) picks its start bank from $6033 before it has ever
+// written it, and hangs unless it finds the 1 it keeps there while running.
+wire waixing_bank = (mapper == 8'd245) && (state == S_CLEARRAM) && (mem_addr == 25'h3C0033);
+
+assign mem_data = waixing_bank ? 8'h01 : (state == S_CLEARRAM || (~copybios && state == S_COPYBIOS)) ? (clearval && ~(state == S_COPYBIOS) ? (mapper == 8'd232 ? 8'h00 : cleardata) : 8'h00) : indata;
 assign mem_write = (((bytes_left != 0) && (state == S_LOADPRG || state == S_LOADCHR || state == S_LOADEXTRA)
 	|| (downloading && (state == S_LOADHEADER || state == S_LOADFDS || state == S_LOADNSFH || state == S_LOADNSFD))) && indata_clk)
 	|| ((bytes_left != 0) && ((state == S_CLEARRAM) || (state == S_COPYBIOS) || (state == S_COPYPLAY)) && clearclk == 4'h2 && !mem_wait);
@@ -1601,12 +1640,14 @@ wire [3:0] prg_nvram = (is_nes20 ? ines[10][7:4] : 4'h0);
 wire       piano = is_nes20 && (ines[15][5:0] == 6'h19);
 wire       mapper99 = ({ines2mapper[1:0], mapper} == 10'd99);
 wire [3:0] vs_hardware_type = (is_nes20 && (ines[7][1:0] == 2'd1)) ? ines[13][7:4] : 4'd0;
+wire       mapper42 = ({ines2mapper[1:0], mapper} == 10'd42);
 wire       mapper99_dual = mapper99 && (vs_hardware_type == 4'd5);
 wire       mapper99_raid = mapper99 && (vs_hardware_type == 4'd6);
 wire has_saves = ines[6][1];
 
 wire       has_misc_rom = is_nes20 && ines[14][1:0] != 2'd0;
-assign mapper_flags[63:61] = 3'd0;
+assign mapper_flags[63:62] = 2'd0;
+assign mapper_flags[61]    = |chr_ram_size[21:14] & has_chr_ram; // more than 8 KiB of CHR-RAM
 assign mapper_flags[60]    = has_misc_rom;                      // NES 2.0 misc ROM present
 assign mapper_flags[59:53] = is_nes20 ? ines[15][6:0] : 7'd0; // NES 2.0 default expansion device
 assign mapper_flags[52:49] = vs_hardware_type; // Vs. hardware/protection type
@@ -1618,7 +1659,8 @@ assign mapper_flags[42:41] = mapper99 ? chr_size2[14:13] : 2'd0; // Exact 8 KiB 
 // its four game ROMs first and appends one remote-side handshake ROM.
 assign mapper_flags[40:38] = mapper99_dual ? prg_size2[16:14] :
 	mapper99_raid ? 3'd4 :
-	mapper99 ? prg_size2[15:13] : 3'd0;
+	mapper99 ? prg_size2[15:13] :
+	mapper42 ? prg_size2[17:15] : 3'd0; // PRG size in 32 KiB units, to find the last bank
 assign mapper_flags[37:36] = is_nes20 ? ines[12][1:0] : 2'b00;
 assign mapper_flags[35]    = is_nes20;
 assign mapper_flags[34:31] = prg_nvram; //NES 2.0 Save RAM shift size (64 << size)
@@ -1731,6 +1773,12 @@ always @(posedge clk) begin
 			end else if (clearval) begin
 				mem_addr <= 25'b0_0011_0000_0000_0000_0000_0000;
 				bytes_left <= 21'hF_FFFF;
+				state <= S_CLEARRAM;
+				clearclk <= 4'h0;
+				cleardone <= 1;
+			end else if (mapper == 8'd245) begin
+				mem_addr <= 25'h3C0033;
+				bytes_left <= 21'h1;
 				state <= S_CLEARRAM;
 				clearclk <= 4'h0;
 				cleardone <= 1;

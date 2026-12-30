@@ -529,7 +529,8 @@ wire has_chr_from_ppu_mapper, prg_bus_write, prg_conflict, prg_conflict_d0, has_
 
 assign save_written = has_flashsaves ? (!prg_linaddr[24] && prg_write && prg_allow) :                            // Flash save: writes to PRG-ROM
 					  (mapper_flags[7:0] == 8'h14) ? (prg_linaddr[21:18] == 4'b1111 && prg_write && prg_allow) : // Mapper 20/FDS
-					  (addr[15:13] == 3'b011 && prg_write) | bram_write;                                     // Default - $6000-$7FFF or BRAM
+					  (addr[15:13] == 3'b011 && prg_write) | bram_write |                                    // Default - $6000-$7FFF or BRAM
+					  ({mapper_flags[18:17], mapper_flags[7:0]} == 10'd513 && ppumem_write && ~chr_linaddr[17]); // Mapper 513 - CHR-RAM
 
 assign mapper_has_flashsaves = has_flashsaves;
 
@@ -655,7 +656,10 @@ wire        chr_rom_read = chr_read & ~chr_read_ex & ~chr_addr[13] & ~chr_allow 
 wire        chr_moved    = chr_settle & chr_rom_read & ~chr_dot_start & (chr_linaddr != chr_rd_addr);
 
 always @(posedge clk)
-	if (mclk_ce) begin
+	if (loading_savestate) begin             // a load moves the address, but not mid-read
+		chr_rd_addr   <= chr_linaddr;
+		chr_unsettled <= 1'b0;
+	end else if (mclk_ce) begin
 		chr_dot_start <= ppu_ce;
 		if (chr_dot_start)
 			chr_rd_addr <= chr_linaddr;

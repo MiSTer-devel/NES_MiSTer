@@ -14,6 +14,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/m50805_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/m50805.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cart.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/video.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/auto_crt_ar.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/composite_decoder.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/composite_board.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/composite_crop.sv

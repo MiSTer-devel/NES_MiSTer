@@ -275,6 +275,7 @@ endmodule
 // 144 - Death Race
 // 145 - Sachen
 // 149 - Sachen
+// 240 - Jing Ke Xin Zhuan, Sheng Huo Lie Zhuan
 module Mapper66(
 	input        clk,         // System clock
 	input        ce,          // M2 ~cpu_clk
@@ -338,6 +339,7 @@ wire Mapper87 = (mapper == 87);
 wire Mapper144 = (mapper == 144);
 wire Mapper145 = (mapper == 145);
 wire Mapper149 = (mapper == 149);
+wire Mapper240 = (mapper == 240);
 
 always @(posedge clk)
 if (~enable) begin
@@ -347,7 +349,7 @@ end else if (SaveStateBus_load) begin
 	prg_bank <= SS_MAP1[ 4: 0];
 	chr_bank <= SS_MAP1[11: 5];
 end else if (ce) begin
-	if (prg_ain[15] & prg_write) begin
+	if (prg_ain[15] & prg_write & ~Mapper240) begin
 		if (GXROM)
 			{prg_bank, chr_bank} <= {3'b0, prg_din[5:4], 5'b0, prg_din[1:0]};
 		else if (Mapper149)
@@ -370,6 +372,8 @@ end else if (ce) begin
 		end else if (Mapper86) begin
 			{prg_bank, chr_bank} <= {3'b0, prg_din[5:4], 4'b0, prg_din[6], prg_din[1:0]};
 		end
+	end else if (Mapper240 & (prg_ain[15:13]==3'b010) & (prg_ain[11] | prg_ain[8]) & prg_write) begin // one board decodes $4800, the other $4100
+		{prg_bank, chr_bank} <= {1'b0, prg_din[7:4], 3'b0, prg_din[3:0]};
 	end else if ((prg_ain[15:8]==8'h41) & prg_write) begin
 		if (Mapper145)
 			{chr_bank} <= {6'b0, prg_din[7]};
@@ -380,8 +384,9 @@ assign SS_MAP1_BACK[ 4: 0] = prg_bank;
 assign SS_MAP1_BACK[11: 5] = chr_bank;
 assign SS_MAP1_BACK[63:12] = 52'b0; // free to be used
 
-assign prg_aout = {2'b00, prg_bank, prg_ain[14:0]};
-assign prg_allow = prg_ain[15] && !prg_write;
+wire prg_is_ram = Mapper240 && (prg_ain[15:13] == 3'b011);
+assign prg_aout = prg_is_ram ? {9'b11_1100_000, prg_ain[12:0]} : {2'b00, prg_bank, prg_ain[14:0]};
+assign prg_allow = prg_ain[15] && !prg_write || prg_is_ram;
 assign chr_allow = flags[15];
 assign chr_aout = {2'b10, chr_bank, chr_ain[12:0]};
 assign vram_ce = chr_ain[13];
@@ -401,12 +406,15 @@ assign SaveStateBus_Dout = enable ? SaveStateBus_Dout_active : 64'h0000000000000
 endmodule
 
 
-// 34 - BxROM or NINA-001
+// 34  - BxROM or NINA-001
+// 177 - Hengedianzi: BxROM with cart RAM and mirroring control
+// 39, 241 - BxROM with cart RAM
+// 521 - Korean Igo
 module Mapper34(
 	input        clk,         // System clock
 	input        ce,          // M2 ~cpu_clk
 	input        enable,      // Mapper enabled
-	input [31:0] flags,       // Cart flags
+	input [63:0] flags,       // Cart flags
 	input [15:0] prg_ain,     // prg address
 	inout [21:0] prg_aout_b,  // prg address out
 	input        prg_read,    // prg read
@@ -454,19 +462,36 @@ reg [15:0] flags_out = {12'h0, 1'b1, 3'b0};
 
 reg [5:0] prg_bank;
 reg [3:0] chr_bank_0, chr_bank_1;
+reg [1:0] ram_bank;
+reg mirroring;
 
-wire NINA = (flags[13:11] != 0); // NINA is used when there is more than 8kb of CHR
+wire [9:0] mapper = {flags[18:17], flags[7:0]};
+wire mapper177 = (mapper == 177);
+wire mapper241 = (mapper == 241) || (mapper == 39);
+wire mapper521 = (mapper == 521);
+wire big_ram = (flags[34:31] >= 4'd9); // 32KB
+wire NINA = (mapper == 34) && (flags[13:11] != 0); // NINA is used when there is more than 8kb of CHR
 always @(posedge clk)
 if (~enable) begin
 	prg_bank <= 0;
 	chr_bank_0 <= 0;
 	chr_bank_1 <= 1; // To be compatible with BxROM
+	ram_bank <= 0;
+	mirroring <= 0;
 end else if (SaveStateBus_load) begin
 	prg_bank   <= SS_MAP1[ 5: 0];
 	chr_bank_0 <= SS_MAP1[ 9: 6];
 	chr_bank_1 <= SS_MAP1[13:10];
+	ram_bank   <= SS_MAP1[15:14];
+	mirroring  <= SS_MAP1[   16];
 end else if (ce && prg_write) begin
-	if (!NINA) begin // BxROM
+	if (mapper521) begin
+		if ({prg_ain[15:12], prg_ain[5:4]} == 6'b0101_10) // $5020
+			prg_bank <= {2'b00, prg_din[3:0]};
+	end else if (mapper177) begin
+		if (prg_ain[15])
+			{ram_bank, mirroring, prg_bank} <= {prg_din[7:5], 1'b0, prg_din[4:0]};
+	end else if (!NINA) begin // BxROM
 		if (prg_ain[15])
 			prg_bank <= prg_din[5:0]; //[1:0] offical, [5:0] oversize
 	end else begin // NINA
@@ -482,18 +507,22 @@ end
 assign SS_MAP1_BACK[ 5: 0] = prg_bank;
 assign SS_MAP1_BACK[ 9: 6] = chr_bank_0;
 assign SS_MAP1_BACK[13:10] = chr_bank_1;
-assign SS_MAP1_BACK[63:14] = 50'b0; // free to be used
+assign SS_MAP1_BACK[15:14] = ram_bank;
+assign SS_MAP1_BACK[   16] = mirroring;
+assign SS_MAP1_BACK[63:17] = 47'b0; // free to be used
 
-wire [21:0] prg_aout_tmp = {1'b0, prg_bank, prg_ain[14:0]};
+// 521 switches 16KB below a fixed bank that sits in its own chip after the first 128KB.
+wire [21:0] prg_aout_tmp = mapper521 ? {2'b00, prg_ain[14] ? 6'd8 : prg_bank, prg_ain[13:0]}
+                                     : {1'b0, prg_bank, prg_ain[14:0]};
 assign chr_allow = flags[15];
 assign chr_aout = {6'b10_0000, chr_ain[12] == 0 ? chr_bank_0 : chr_bank_1, chr_ain[11:0]};
 assign vram_ce = chr_ain[13];
-assign vram_a10 = flags[14] ? chr_ain[10] : chr_ain[11];
+assign vram_a10 = (mapper177 ? !mirroring : flags[14]) ? chr_ain[10] : chr_ain[11];
 
-wire prg_is_ram = (prg_ain >= 'h6000 && prg_ain < 'h8000) && NINA;
+wire prg_is_ram = (prg_ain >= 'h6000 && prg_ain < 'h8000) && (NINA || mapper177 || mapper241);
 assign prg_allow = prg_ain[15] && !prg_write || prg_is_ram;
 
-wire [21:0] prg_ram = {9'b11_1100_000, prg_ain[12:0]};
+wire [21:0] prg_ram = {7'b11_1100_0, big_ram ? ram_bank : 2'b00, prg_ain[12:0]};
 assign prg_aout = prg_is_ram ? prg_ram : prg_aout_tmp;
 
 // savestate
@@ -1260,6 +1289,7 @@ end else if (ce) begin
 			3'b001: begin
 			         {mode[0], inner}   <= {(mode[1] ? mode[0] : prg_din[4]), prg_din[3:0]};     // "inner" bank
 			         {outer[5:3]}       <= {(mapper == 2) ? prg_din[6:4] : outer[5:3]};          // Oversize mapper 2
+			         if (mapper == 7) outer[3] <= prg_din[3];                                    // Oversize mapper 7
 			        end
 			3'b010:  {mode}             <= {prg_din[5:0]};                                       // mode register
 			3'b011:  {outer}            <= {prg_din[5:0]};                                       // "outer" bank
@@ -1314,7 +1344,7 @@ wire [21:0] prg_aout_tmp = {1'b0, a53prg, prg_ain[13:0]};
 wire [21:0] prg_ram = {9'b11_1100_000, prg_ain[12:0]}; // assuming (flags[] == 7) => 8K
 assign prg_aout = prg_is_ram ? prg_ram : prg_aout_tmp;
 assign prg_allow = prg_ain[15] && !prg_write || prg_is_ram;
-assign prg_conflict = prg_ain[15] && (mapper == 3) && (submapper != 1);
+assign prg_conflict = prg_ain[15] && (((mapper == 3) && (submapper != 1)) || ((mapper == 2 || mapper == 7) && (submapper == 2)));
 assign chr_allow = flags[15];
 assign chr_aout = {7'b10_0000_0, a53chr, chr_ain[12:0]};
 wire [4:0] submapper = flags[24:21];
